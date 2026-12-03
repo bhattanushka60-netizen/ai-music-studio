@@ -1,0 +1,436 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#080812" />
+  <title>AI Music Studio · Remix, Karaoke &amp; Lyrics</title>
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="apple-touch-icon" href="/static/icon-192.png" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-badge">♫</div>
+      <div>AI MUSIC <span>STUDIO</span></div>
+    </div>
+    <div class="health-pills">
+      <span id="pillServer" class="pill">Connecting...</span>
+      <span id="pillFfmpeg" class="pill">FFmpeg: ...</span>
+      <span id="pillGemini" class="pill" style="cursor:pointer" title="Click to set or check Gemini API Key">Gemini AI: ...</span>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- Persistent Studio Deck -->
+    <section class="card">
+      <div class="deck-header">
+        <div id="dropzone" class="dropzone">
+          <div class="track-meta">
+            <div id="trackName" class="track-title">No track loaded yet</div>
+            <div id="trackSub" class="muted">Drop any MP3, WAV, M4A, FLAC, OGG or load our built-in demo beat</div>
+          </div>
+          <div class="actions" style="margin-top:0">
+            <label class="btn sm" style="cursor:pointer">
+              + Choose Song
+              <input id="fileInput" type="file" accept="audio/*,video/*" hidden />
+            </label>
+            <button id="demoBtn" class="btn secondary sm" type="button">Load Demo Beat</button>
+          </div>
+        </div>
+
+        <div class="visualizer-wrap">
+          <canvas id="spectrum" width="520" height="80"></canvas>
+        </div>
+      </div>
+
+      <audio id="player" crossorigin="anonymous"></audio>
+
+      <div class="transport-bar">
+        <button id="playBtn" class="btn teal sm" type="button" disabled>▶ Play</button>
+        <input id="seekBar" type="range" min="0" max="100" step="0.1" value="0" disabled />
+        <span id="timeDisplay" class="timecode">00:00 / 00:00</span>
+        <button id="autoKaraokeTopBtn" class="btn sm" type="button" title="Remove all vocals and auto-add synced lyrics in the song's language">✨ 1-Click Auto Karaoke</button>
+        <button id="openStageTopBtn" class="btn secondary sm" type="button">🎤 Karaoke Stage</button>
+      </div>
+    </section>
+
+    <!-- Studio Navigation Tabs -->
+    <nav class="tabs" role="tablist">
+      <button class="tab-btn active" data-tab="remix" type="button">🎛️ Remix Deck</button>
+      <button class="tab-btn" data-tab="karaoke" type="button">🎤 Karaoke &amp; Stems</button>
+      <button class="tab-btn" data-tab="lyrics" type="button">🌐 Any-Language Lyrics &amp; Sync</button>
+      <button class="tab-btn" data-tab="settings" type="button">⚙️ Settings &amp; Mobile</button>
+    </nav>
+
+    <!-- TAB 1: REMIX DECK -->
+    <section id="tab-remix" class="tab-panel active">
+      <div class="card">
+        <h2>✨ Gemini AI Remix Director</h2>
+        <p class="muted">Describe the vibe in <strong>any language</strong> (e.g., <em>"Bollywood monsoon slowed + reverb"</em>, <em>"High-energy DJ club bass"</em>, <em>"8D night drive"</em>) and Gemini sets every slider + beat automatically.</p>
+        <div class="actions" style="margin-top:8px">
+          <input id="aiRemixPrompt" type="text" placeholder="Describe your remix style in Hindi, English, or any language..." style="flex:1;min-width:220px" />
+          <button id="aiRemixBtn" class="btn teal" type="button">✨ Auto-Remix with Gemini</button>
+        </div>
+        <div id="aiRemixStatus" class="status-box hidden"></div>
+      </div>
+
+      <div class="card">
+        <h2>
+          <span>Remix Presets &amp; Sound Shaping</span>
+          <button id="resetRemixBtn" class="btn secondary sm" type="button">Reset All</button>
+        </h2>
+
+        <div id="presetRow" class="preset-row">
+          <button class="chip active" data-preset="clean" type="button">Clean</button>
+          <button class="chip" data-preset="dj" type="button">DJ Club</button>
+          <button class="chip" data-preset="slowed" type="button">Slowed + Reverb</button>
+          <button class="chip" data-preset="nightcore" type="button">Nightcore</button>
+          <button class="chip" data-preset="lofi" type="button">Lo-Fi Chill</button>
+          <button class="chip" data-preset="bass" type="button">Bass Boosted</button>
+          <button class="chip" data-preset="warm" type="button">Warm Vocal</button>
+          <button class="chip" data-preset="karaoke" type="button">Instant Karaoke</button>
+          <button class="chip" data-preset="eightd" type="button">8D Spatial</button>
+        </div>
+
+        <div class="grid-3">
+          <div class="control">
+            <label>Bass (150 Hz) <span id="bassVal" class="val">0 dB</span></label>
+            <input id="bassSlider" type="range" min="-12" max="12" step="0.5" value="0" />
+          </div>
+          <div class="control">
+            <label>Mid (1 kHz) <span id="midVal" class="val">0 dB</span></label>
+            <input id="midSlider" type="range" min="-12" max="12" step="0.5" value="0" />
+          </div>
+          <div class="control">
+            <label>Treble (4 kHz) <span id="trebleVal" class="val">0 dB</span></label>
+            <input id="trebleSlider" type="range" min="-12" max="12" step="0.5" value="0" />
+          </div>
+
+          <div class="control">
+            <label>Tempo / Speed <span id="tempoVal" class="val">1.00×</span></label>
+            <input id="tempoSlider" type="range" min="0.60" max="1.50" step="0.01" value="1.00" />
+          </div>
+          <div class="control">
+            <label>Pitch Shift (Export) <span id="pitchVal" class="val">0 st</span></label>
+            <input id="pitchSlider" type="range" min="-6" max="6" step="1" value="0" />
+          </div>
+          <div class="control">
+            <label>Live Vocal Cut (Karaoke) <span id="vocalCutVal" class="val">0%</span></label>
+            <input id="vocalCutSlider" type="range" min="0" max="100" step="1" value="0" />
+          </div>
+
+          <div class="control">
+            <label>Reverb Space <span id="reverbVal" class="val">0%</span></label>
+            <input id="reverbSlider" type="range" min="0" max="100" step="1" value="0" />
+          </div>
+          <div class="control">
+            <label>Echo Delay <span id="echoVal" class="val">0%</span></label>
+            <input id="echoSlider" type="range" min="0" max="60" step="1" value="0" />
+          </div>
+          <div class="control">
+            <label>8D Auto-Pan / Width <span id="spatialVal" class="val">0%</span></label>
+            <input id="spatialSlider" type="range" min="0" max="100" step="1" value="0" />
+          </div>
+        </div>
+
+        <label class="toggle-row">
+          <input id="preservePitchToggle" type="checkbox" checked />
+          <span>Preserve Pitch when changing Tempo (uncheck for vinyl / slowed+reverb / nightcore pitch feel)</span>
+        </label>
+      </div>
+
+      <div class="grid-2">
+        <!-- Built-in Beat Layer -->
+        <div class="card">
+          <h2>🥁 Built-in Remix Beat Layer</h2>
+          <p class="muted">Layer a live synthesized drum groove on top of any track or karaoke instrumental.</p>
+          <div class="grid-2">
+            <div>
+              <label class="field-label">Drum Pattern</label>
+              <select id="beatStyle">
+                <option value="off">Off</option>
+                <option value="club">Club / House</option>
+                <option value="lofi">Lo-Fi Chill</option>
+                <option value="trap">Trap Bounce</option>
+                <option value="desi">Desi Groove</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label">Beat BPM (<span id="beatBpmVal">110</span>)</label>
+              <input id="beatBpm" type="range" min="70" max="150" value="110" />
+            </div>
+          </div>
+          <div class="control" style="margin-top:12px">
+            <label>Beat Volume <span id="beatVolVal" class="val">45%</span></label>
+            <input id="beatVol" type="range" min="0" max="100" value="45" />
+          </div>
+          <div class="actions">
+            <button id="beatToggleBtn" class="btn secondary sm" type="button">▶ Start Beat Layer</button>
+          </div>
+        </div>
+
+        <!-- Studio Export & Live Record -->
+        <div class="card">
+          <h2>💾 Export Studio Remix &amp; Record</h2>
+          <p class="muted">Render a crisp studio MP3/WAV on the local FFmpeg engine, or record live browser mix + mic.</p>
+          <div class="actions">
+            <button id="exportMp3Btn" class="btn teal" type="button">Export Studio MP3 (320k)</button>
+            <button id="exportWavBtn" class="btn secondary" type="button">Export Lossless WAV</button>
+          </div>
+          <div class="actions">
+            <button id="recordBtn" class="btn" type="button">● Record Live Mix</button>
+            <button id="stopRecordBtn" class="btn danger" type="button" disabled>■ Stop &amp; Download</button>
+          </div>
+          <div id="remixStatus" class="status-box">Load a track to preview effects or render an export.</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: KARAOKE & STEMS -->
+    <section id="tab-karaoke" class="tab-panel">
+      <div class="grid-2">
+        <div class="card">
+          <h2>🎚️ AI Vocal Separation (Karaoke Builder)</h2>
+          <p class="muted">Separates lead vocals from instruments while preserving kick drum and bassline.</p>
+
+          <label class="field-label">Separation Engine</label>
+          <select id="sepMode">
+            <option value="studio">Studio Spectral AI (Instant · Local)</option>
+            <option value="demucs" id="demucsOpt" disabled>Demucs Neural AI (Not installed)</option>
+          </select>
+
+          <div class="grid-2" style="margin-top:10px">
+            <div class="control">
+              <label>Vocal Removal Strength <span id="sepStrengthVal" class="val">115%</span></label>
+              <input id="sepStrength" type="range" min="60" max="135" value="115" />
+            </div>
+            <div>
+              <label class="field-label">Output Format</label>
+              <select id="sepFormat">
+                <option value="mp3">MP3 (Fast, Compact)</option>
+                <option value="wav">WAV (Lossless)</option>
+              </select>
+            </div>
+          </div>
+
+          <label class="toggle-row">
+            <input id="preserveBassCheck" type="checkbox" checked />
+            <span>Preserve sub-bass &amp; kick drum (&lt; 145 Hz)</span>
+          </label>
+
+          <div class="actions">
+            <button id="autoKaraokeBtn" class="btn teal" type="button">✨ 1-Click Auto Karaoke (Remove Vocals + Auto Lyrics)</button>
+            <button id="separateBtn" class="btn secondary" type="button">Separate Stems Only</button>
+          </div>
+          <div id="sepStatus" class="status-box">Ready. Load a song above and click Separate.</div>
+
+          <div id="stemsResult" class="hidden" style="margin-top:14px">
+            <div class="grid-2">
+              <div class="stem-box">
+                <h3>🎵 Karaoke Instrumental</h3>
+                <audio id="instAudio" controls></audio>
+                <div class="actions">
+                  <button id="loadInstBtn" class="btn teal sm" type="button">Load into Studio Deck</button>
+                  <a id="dlInstLink" class="btn secondary sm" download>Download</a>
+                </div>
+              </div>
+              <div class="stem-box">
+                <h3>🎙️ Isolated Vocals</h3>
+                <audio id="vocAudio" controls></audio>
+                <div class="actions">
+                  <button id="loadVocBtn" class="btn secondary sm" type="button">Load Vocals</button>
+                  <a id="dlVocLink" class="btn secondary sm" download>Download</a>
+                </div>
+              </div>
+            </div>
+            <div class="actions">
+              <a id="dlZipLink" class="btn sm" download="AI_Music_Stems.zip">📦 Download Both Stems (ZIP)</a>
+            </div>
+          </div>
+        </div>
+
+        <!-- Sing-Along Mic + Live Lyrics Preview -->
+        <div class="card">
+          <h2>🎤 Sing-Along Mic &amp; Stage</h2>
+          <p class="muted">Plug in headphones, turn on live mic monitor with reverb, and sing along to synced lyrics.</p>
+
+          <div class="grid-2">
+            <div class="control">
+              <label>Mic Monitor Gain <span id="micGainVal" class="val">75%</span></label>
+              <input id="micGain" type="range" min="0" max="150" value="75" />
+            </div>
+            <div class="control">
+              <label>Mic Reverb <span id="micReverbVal" class="val">25%</span></label>
+              <input id="micReverb" type="range" min="0" max="100" value="25" />
+            </div>
+          </div>
+
+          <div class="actions">
+            <button id="micToggleBtn" class="btn" type="button">🎙️ Enable Live Mic</button>
+            <button id="openStageBtn" class="btn teal" type="button">📺 Open Full-Screen Stage</button>
+          </div>
+          <div id="micStatus" class="status-box">Microphone off. Use headphones to prevent speaker feedback.</div>
+
+          <div class="karaoke-inline" style="margin-top:14px">
+            <div id="inlineActiveLine" class="k-active">Your synced lyrics will appear here</div>
+            <div id="inlineNextLine" class="k-next">Go to "Any-Language Lyrics &amp; Sync" to generate or sync lyrics</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: ANY-LANGUAGE LYRICS & SYNC -->
+    <section id="tab-lyrics" class="tab-panel">
+      <div class="grid-2">
+        <div class="card">
+          <h2>🌐 Any-Language AI Lyrics Studio</h2>
+          <p class="muted">Pick a language or type <strong>any language or dialect</strong> (Hindi, Marathi, Punjabi, Korean, Spanish, Arabic, Hinglish, etc.).</p>
+
+          <div id="langChips" class="preset-row">
+            <button class="chip active" data-lang="Hindi" type="button">Hindi</button>
+            <button class="chip" data-lang="English" type="button">English</button>
+            <button class="chip" data-lang="Marathi" type="button">Marathi</button>
+            <button class="chip" data-lang="Punjabi" type="button">Punjabi</button>
+            <button class="chip" data-lang="Tamil" type="button">Tamil</button>
+            <button class="chip" data-lang="Telugu" type="button">Telugu</button>
+            <button class="chip" data-lang="Bengali" type="button">Bengali</button>
+            <button class="chip" data-lang="Urdu" type="button">Urdu</button>
+            <button class="chip" data-lang="Spanish" type="button">Spanish</button>
+            <button class="chip" data-lang="Korean" type="button">Korean</button>
+            <button class="chip" data-lang="Japanese" type="button">Japanese</button>
+            <button class="chip" data-lang="Arabic" type="button">Arabic</button>
+          </div>
+
+          <div class="grid-2">
+            <div>
+              <label class="field-label">Language (or type ANY language)</label>
+              <input id="lyricsLang" type="text" value="Hindi" placeholder="e.g. Hindi, Hinglish, Gujarati, French..." />
+            </div>
+            <div>
+              <label class="field-label">Mood / Style</label>
+              <input id="lyricsMood" type="text" value="Romantic &amp; Uplifting" placeholder="e.g. Party, Sad, Lo-Fi, Devotional" />
+            </div>
+          </div>
+
+          <label class="field-label">Song Theme / Story Prompt</label>
+          <input id="lyricsTheme" type="text" placeholder="e.g. Dancing under monsoon stars with friends" />
+
+          <label class="toggle-row">
+            <input id="romanizedCheck" type="checkbox" />
+            <span>Include Romanized / Phonetic karaoke pronunciation guide</span>
+          </label>
+
+          <div class="actions">
+            <button id="genLyricsBtn" class="btn teal" type="button">✨ Generate Lyrics (Gemini AI)</button>
+            <button id="templateLyricsBtn" class="btn secondary sm" type="button">Insert Sample Lyrics</button>
+          </div>
+
+          <label class="field-label">Lyrics Editor (Edit freely or paste your own .lrc / plain text)</label>
+          <textarea id="lyricsEditor" placeholder="Paste lyrics or LRC timestamps like [00:12.50] Line here..."></textarea>
+
+          <div class="grid-2" style="margin-top:8px">
+            <input id="translateTarget" type="text" placeholder="Target language (e.g. English, Hinglish, Marathi)" />
+            <div class="actions" style="margin-top:0">
+              <button id="translateBtn" class="btn secondary sm" type="button">Translate</button>
+              <button id="translitBtn" class="btn secondary sm" type="button">Phonetic Script</button>
+            </div>
+          </div>
+
+          <div id="lyricsStatus" class="status-box">Manual &amp; LRC lyrics work offline. AI generation uses your free Gemini API key.</div>
+        </div>
+
+        <!-- Karaoke Sync & Video Export -->
+        <div class="card">
+          <h2>⏱️ Karaoke Sync &amp; MP4 Video Builder</h2>
+          <p class="muted">Play the song and press <strong>Space</strong> (or click Tap Line) to timestamp each line, or auto-sync.</p>
+
+          <label class="field-label">Karaoke Video Title</label>
+          <input id="karaokeTitle" type="text" value="AI Music Studio Karaoke" />
+
+          <div class="actions">
+            <button id="loadSyncBtn" class="btn sm" type="button">1. Load Lines from Editor</button>
+            <button id="tapSyncBtn" class="btn teal sm" type="button">2. Tap Current Line (Space)</button>
+            <button id="autoSyncBtn" class="btn secondary sm" type="button">Auto-Sync Timing</button>
+          </div>
+
+          <div id="syncList" class="sync-list" style="margin-top:12px">
+            <div class="muted" style="padding:12px">Click "Load Lines from Editor" to start syncing karaoke timestamps.</div>
+          </div>
+
+          <div class="actions">
+            <button id="exportLrcBtn" class="btn secondary sm" type="button">Download .LRC</button>
+            <button id="exportSrtBtn" class="btn secondary sm" type="button">Download .SRT</button>
+            <button id="renderVideoBtn" class="btn teal" type="button">🎬 Render Karaoke Video (.MP4)</button>
+          </div>
+
+          <div id="videoStatus" class="status-box">Supports Hindi, Marathi, Arabic, Korean, English &amp; all Unicode scripts.</div>
+          <div id="videoResult" class="hidden" style="margin-top:12px">
+            <video id="videoPreview" class="video-preview" controls></video>
+            <div class="actions">
+              <a id="dlVideoLink" class="btn teal sm" download="AI_Karaoke_Video.mp4">Download MP4 Video</a>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: SETTINGS & MOBILE -->
+    <section id="tab-settings" class="tab-panel">
+      <div class="grid-2">
+        <div class="card">
+          <h2>🔑 Google Gemini Free API Setup</h2>
+          <p class="muted">Saved safely in your local <code>.env</code> file on this PC (never exposed in frontend code). Get a free key at <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener" style="color:var(--accent)">aistudio.google.com/apikey</a>.</p>
+          <label class="field-label">Gemini API Key</label>
+          <input id="geminiKeyInput" type="password" placeholder="AIzaSy..." />
+
+          <label class="field-label">Gemini Model</label>
+          <select id="geminiModelSelect">
+            <option value="gemini-2.5-flash">gemini-2.5-flash (Recommended)</option>
+            <option value="gemini-2.0-flash">gemini-2.0-flash (Fallback)</option>
+          </select>
+
+          <div class="actions">
+            <button id="saveSettingsBtn" class="btn teal" type="button">Save API Settings</button>
+            <button id="testGeminiBtn" class="btn secondary" type="button">Test Gemini Connection</button>
+          </div>
+          <div id="settingsStatus" class="status-box">Checking current configuration...</div>
+        </div>
+
+        <div class="card">
+          <h2>📱 Mobile Install (PWA &amp; Android APK) &amp; Diagnostics</h2>
+          <p class="muted">Install on Android Chrome with <strong>Add to Home Screen / Install App</strong> (over HTTPS), or compile a standalone APK using the included <code>android_app/</code> project and free GitHub Actions builder.</p>
+          <div class="actions">
+            <button id="installPwaBtn" class="btn teal sm hidden" type="button">📲 Install Studio App</button>
+          </div>
+          <div id="diagBox" class="status-box">Loading diagnostics...</div>
+          <p class="muted" style="margin-top:12px">
+            <strong>Cloud HTTPS Tip:</strong> Deploy this folder to Render's free <code>$0/mo</code> tier (using the included <code>Dockerfile</code> &amp; <code>render.yaml</code>) to get a permanent <code>https://</code> link for your phone &amp; APK.
+          </p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Full-Screen Karaoke Stage Overlay -->
+  <div id="stageOverlay" class="stage-overlay">
+    <div style="display:flex;justify-content:space-between;align-items:center">
+      <div class="brand">🎤 <span>KARAOKE STAGE</span></div>
+      <button id="closeStageBtn" class="btn secondary sm" type="button">✕ Exit Stage</button>
+    </div>
+
+    <div class="stage-center">
+      <div id="stageActiveLine" class="stage-line">Load &amp; sync lyrics to start singing</div>
+      <div id="stageNextLine" class="stage-next"></div>
+    </div>
+
+    <div class="stage-controls">
+      <button id="stagePlayBtn" class="btn teal" type="button">▶ Play / Pause</button>
+      <span id="stageTime" class="timecode" style="text-align:center">00:00 / 00:00</span>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

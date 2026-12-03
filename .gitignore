@@ -1,0 +1,16 @@
+.env
+.app_profile/
+jobs/
+__pycache__/
+*.pyc
+*.pyo
+*.lnk
+desktop_app.py
+AI Music Studio.pyw
+create_shortcuts.ps1
+run_studio.bat
+run_studio_https.bat
+android_app/.gradle/
+android_app/build/
+android_app/app/build/
+android_app/local.properties
