@@ -6,6 +6,7 @@ processing for fast local stem separation, remix rendering, and karaoke MP4 expo
 
 from __future__ import annotations
 
+import gc
 import importlib.util
 import math
 import os
@@ -151,12 +152,12 @@ def _write_stereo_wav(wav_path: str | Path, sr: int, audio: np.ndarray) -> None:
 def compute_spectral_stems(
     audio: np.ndarray,
     sr: int,
-    strength: float = 1.12,
+    strength: float = 1.15,
     preserve_bass: bool = True,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Separate stereo audio into (instrumental, vocals) using coherence + HPSS mid masking."""
-    nperseg = 4096
-    noverlap = 3072
+    nperseg = 2048
+    noverlap = 1536
 
     freqs, _, z_left = stft(audio[:, 0], fs=sr, window="hann", nperseg=nperseg, noverlap=noverlap)
     _, _, z_right = stft(audio[:, 1], fs=sr, window="hann", nperseg=nperseg, noverlap=noverlap)
@@ -174,8 +175,8 @@ def compute_spectral_stems(
     harm_weight = np.ones_like(mag_mid, dtype=np.float32)
     if np.any(vocal_band):
         band_mag = mag_mid[vocal_band]
-        harm = median_filter(band_mag, size=(1, 15))
-        perc = median_filter(band_mag, size=(15, 1))
+        harm = median_filter(band_mag, size=(1, 13))
+        perc = median_filter(band_mag, size=(13, 1))
         harm_ratio = (harm ** 2) / (harm ** 2 + perc ** 2 + eps)
         harm_weight[vocal_band] = 0.42 + 0.58 * harm_ratio
 
@@ -217,14 +218,74 @@ def compute_spectral_stems(
     return inst, vocals
 
 
+def separate_wav_streaming(
+    src_wav: str | Path,
+    inst_wav: str | Path,
+    voc_wav: str | Path | None = None,
+    strength: float = 1.15,
+    preserve_bass: bool = True,
+    chunk_seconds: int = 12,
+) -> None:
+    """Stream-process a stereo WAV in small overlapping chunks to keep peak RAM under ~45 MB."""
+    with wave.open(str(src_wav), "rb") as wf_in:
+        sr = wf_in.getframerate()
+        channels = wf_in.getnchannels()
+        total_frames = wf_in.getnframes()
+
+        chunk_frames = max(sr * chunk_seconds, 44100)
+        pad_frames = 4096
+
+        wf_inst = wave.open(str(inst_wav), "wb")
+        wf_inst.setnchannels(2)
+        wf_inst.setsampwidth(2)
+        wf_inst.setframerate(sr)
+
+        wf_voc = None
+        if voc_wav is not None:
+            wf_voc = wave.open(str(voc_wav), "wb")
+            wf_voc.setnchannels(2)
+            wf_voc.setsampwidth(2)
+            wf_voc.setframerate(sr)
+
+        try:
+            for pos in range(0, total_frames, chunk_frames):
+                read_start = max(0, pos - pad_frames)
+                read_end = min(total_frames, pos + chunk_frames + pad_frames)
+                wf_in.setpos(read_start)
+                raw = wf_in.readframes(read_end - read_start)
+                arr = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+                if channels == 1:
+                    chunk_audio = np.stack([arr, arr], axis=1)
+                else:
+                    chunk_audio = arr.reshape(-1, channels)[:, :2]
+
+                inst_chunk, voc_chunk = compute_spectral_stems(
+                    chunk_audio, sr, strength=strength, preserve_bass=preserve_bass
+                )
+
+                left_trim = pos - read_start
+                valid_len = min(chunk_frames, total_frames - pos)
+                inst_valid = np.clip(inst_chunk[left_trim : left_trim + valid_len], -0.98, 0.98)
+                wf_inst.writeframes((inst_valid * 32767.0).astype(np.int16).tobytes())
+
+                if wf_voc is not None:
+                    voc_valid = np.clip(voc_chunk[left_trim : left_trim + valid_len], -0.98, 0.98)
+                    wf_voc.writeframes((voc_valid * 32767.0).astype(np.int16).tobytes())
+        finally:
+            wf_inst.close()
+            if wf_voc is not None:
+                wf_voc.close()
+            gc.collect()
+
+
 def separate_vocals_spectral(
     input_path: str | Path,
     out_dir: str | Path,
-    strength: float = 1.0,
+    strength: float = 1.15,
     preserve_bass: bool = True,
     out_format: str = "mp3",
 ) -> dict[str, Path]:
-    """Run local STFT spectral separation and write instrumental, vocals, and ZIP archive."""
+    """Run low-RAM streaming STFT spectral separation and write instrumental, vocals, and ZIP."""
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
 
@@ -232,13 +293,10 @@ def separate_vocals_spectral(
         tmp_dir = Path(tmp)
         src_wav = tmp_dir / "source.wav"
         decode_to_wav(input_path, src_wav, sample_rate=44100)
-        sr, audio = _read_stereo_wav(src_wav)
-        inst, vocals = compute_spectral_stems(audio, sr, strength=strength, preserve_bass=preserve_bass)
 
         inst_wav = tmp_dir / "instrumental.wav"
         voc_wav = tmp_dir / "vocals.wav"
-        _write_stereo_wav(inst_wav, sr, inst)
-        _write_stereo_wav(voc_wav, sr, vocals)
+        separate_wav_streaming(src_wav, inst_wav, voc_wav, strength=strength, preserve_bass=preserve_bass)
 
         fmt = "wav" if out_format.lower() == "wav" else "mp3"
         inst_final = out_path / f"instrumental.{fmt}"
@@ -340,9 +398,15 @@ def render_remix_ffmpeg(input_path: str | Path, out_path: str | Path, params: di
         decode_to_wav(input_path, work_wav, sample_rate=44100)
 
         if vocal_cut > 2.0:
-            sr, audio = _read_stereo_wav(work_wav)
-            inst, _ = compute_spectral_stems(audio, sr, strength=vocal_cut / 100.0, preserve_bass=True)
-            _write_stereo_wav(work_wav, sr, inst)
+            cut_wav = tmp_dir / "cut.wav"
+            separate_wav_streaming(
+                work_wav,
+                cut_wav,
+                voc_wav=None,
+                strength=(vocal_cut / 100.0) * 1.15,
+                preserve_bass=True,
+            )
+            work_wav = cut_wav
 
         filters: list[str] = []
 

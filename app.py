@@ -51,9 +51,31 @@ def add_cors_headers(response):
     """Allow cross-origin requests and prevent MIME sniffing on downloads."""
     response.headers["Access-Control-Allow-Origin"] = os.getenv("CORS_ORIGINS", "*")
     response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
-    response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
+    response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, X-Gemini-Api-Key, X-Gemini-Model"
     response.headers["X-Content-Type-Options"] = "nosniff"
     return response
+
+
+@app.errorhandler(413)
+def handle_too_large(_err):
+    """Return JSON instead of HTML when an upload exceeds MAX_CONTENT_LENGTH."""
+    return jsonify({"detail": "Uploaded audio file exceeds the 120 MB limit."}), 413
+
+
+@app.errorhandler(500)
+def handle_server_error(err):
+    """Return JSON instead of HTML on unexpected server errors."""
+    return jsonify({"detail": f"Server error: {err}"}), 500
+
+
+def _req_gemini_key() -> str:
+    """Resolve Gemini API key from server environment or per-browser header fallback."""
+    return (os.getenv("GEMINI_API_KEY", "").strip() or request.headers.get("X-Gemini-Api-Key", "").strip())
+
+
+def _req_gemini_model() -> str:
+    """Resolve Gemini model from request header or server environment."""
+    return (request.headers.get("X-Gemini-Model", "").strip() or os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip())
 
 
 def _cleanup_old_jobs(max_age_seconds: int = 7200) -> None:
@@ -229,6 +251,8 @@ def api_lyrics():
             mood=mood,
             genre=genre,
             include_romanized=include_romanized,
+            api_key=_req_gemini_key(),
+            model=_req_gemini_model(),
         )
         return jsonify(result)
     except ValueError as exc:
@@ -252,7 +276,13 @@ def api_translate_lyrics():
         return jsonify({"detail": "Paste or generate lyrics first."}), 400
 
     try:
-        result = gemini_client.transform_lyrics(lyrics=lyrics, target_language=target_language, mode=mode)
+        result = gemini_client.transform_lyrics(
+            lyrics=lyrics,
+            target_language=target_language,
+            mode=mode,
+            api_key=_req_gemini_key(),
+            model=_req_gemini_model(),
+        )
         return jsonify(result)
     except ValueError as exc:
         return jsonify({"detail": str(exc)}), 503
@@ -274,7 +304,7 @@ def api_ai_remix():
         return jsonify({"detail": "Prompt is too long (max 500 characters)."}), 400
 
     try:
-        return jsonify(gemini_client.ai_remix_settings(vibe))
+        return jsonify(gemini_client.ai_remix_settings(vibe, api_key=_req_gemini_key(), model=_req_gemini_model()))
     except ValueError as exc:
         return jsonify({"detail": str(exc)}), 503
     except Exception as exc:
@@ -287,8 +317,9 @@ def api_test_gemini():
     if request.method == "OPTIONS":
         return ("", 204)
     try:
-        reply = gemini_client.test_connection()
-        return jsonify({"ok": True, "reply": reply, "model": os.getenv("GEMINI_MODEL", "gemini-2.5-flash")})
+        model = _req_gemini_model()
+        reply = gemini_client.test_connection(api_key=_req_gemini_key(), model=model)
+        return jsonify({"ok": True, "reply": reply, "model": model})
     except ValueError as exc:
         return jsonify({"detail": str(exc)}), 503
     except Exception as exc:
@@ -388,14 +419,17 @@ def api_auto_karaoke():
     lines: list[dict[str, Any]] = []
     lrc_text = ""
 
-    if not os.getenv("GEMINI_API_KEY", "").strip():
+    active_key = _req_gemini_key()
+    if not active_key:
         lyrics_status = "no_key"
         lyrics_note = "Vocals removed! Add your free Gemini API key in Settings to auto-transcribe lyrics in the song's language."
     else:
         try:
             ai_clip = job_dir / "ai_clip.mp3"
             audio_engine.prepare_ai_audio_clip(input_path, ai_clip)
-            tr = gemini_client.transcribe_song_lyrics(ai_clip, duration=duration)
+            tr = gemini_client.transcribe_song_lyrics(
+                ai_clip, duration=duration, api_key=active_key, model=_req_gemini_model()
+            )
             detected_language = tr.get("language", "")
             detected_title = tr.get("title", "")
             lines = tr.get("lines") or []

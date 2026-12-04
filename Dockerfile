@@ -11,4 +11,4 @@ COPY . .
 
 EXPOSE 10000
 
-CMD ["gunicorn", "--workers", "1", "--threads", "4", "--timeout", "300", "--bind", "0.0.0.0:10000", "app:app"]
+CMD ["gunicorn", "--workers", "1", "--threads", "2", "--max-requests", "30", "--max-requests-jitter", "5", "--timeout", "300", "--bind", "0.0.0.0:10000", "app:app"]

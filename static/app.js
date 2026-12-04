@@ -79,18 +79,41 @@
     });
   });
 
+  // ---------- Safe Response & Gemini Header Helpers ----------
+  async function parseJsonSafe(res) {
+    const text = await res.text();
+    if (!text) {
+      throw new Error(`Server returned an empty response (HTTP ${res.status}). On free cloud hosting, please retry in a few seconds or use a shorter clip.`);
+    }
+    try {
+      return JSON.parse(text);
+    } catch {
+      throw new Error(`Unexpected server response (HTTP ${res.status}): ${text.slice(0, 140)}`);
+    }
+  }
+
+  function aiHeaders(extra = {}) {
+    const headers = { ...extra };
+    const savedKey = (localStorage.getItem("aimusic_gemini_key") || "").trim();
+    const savedModel = (localStorage.getItem("aimusic_gemini_model") || "").trim();
+    if (savedKey) headers["X-Gemini-Api-Key"] = savedKey;
+    if (savedModel) headers["X-Gemini-Model"] = savedModel;
+    return headers;
+  }
+
   // ---------- Health & Settings ----------
   async function refreshHealth() {
     try {
       const res = await fetch("/health");
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       $("pillServer").textContent = "Studio Online";
       $("pillServer").className = "pill ok";
       $("pillFfmpeg").textContent = `FFmpeg: ${data.ffmpeg}`;
       $("pillFfmpeg").className = "pill ok";
 
-      if (data.gemini_configured) {
-        $("pillGemini").textContent = "Gemini AI: Ready";
+      const localKey = (localStorage.getItem("aimusic_gemini_key") || "").trim();
+      if (data.gemini_configured || localKey) {
+        $("pillGemini").textContent = data.gemini_configured ? "Gemini AI: Ready" : "Gemini AI: Saved (Browser)";
         $("pillGemini").className = "pill ok";
       } else {
         $("pillGemini").textContent = "Gemini AI: Add Key in Settings";
@@ -119,10 +142,14 @@
   async function refreshSettings() {
     try {
       const res = await fetch("/api/settings");
-      const data = await res.json();
-      $("geminiModelSelect").value = data.gemini_model || "gemini-2.5-flash";
+      const data = await parseJsonSafe(res);
+      const localModel = localStorage.getItem("aimusic_gemini_model");
+      const localKey = (localStorage.getItem("aimusic_gemini_key") || "").trim();
+      $("geminiModelSelect").value = localModel || data.gemini_model || "gemini-2.5-flash";
       if (data.gemini_configured) {
-        setStatus("settingsStatus", `Gemini API key configured (${data.gemini_key_masked}).`);
+        setStatus("settingsStatus", `Gemini API key configured on server (${data.gemini_key_masked}).`);
+      } else if (localKey) {
+        setStatus("settingsStatus", `Gemini API key saved in this browser (${localKey.slice(0, 6)}...${localKey.slice(-4)}). For all devices, also add GEMINI_API_KEY in Render Environment.`);
       } else {
         setStatus("settingsStatus", "No Gemini API key saved yet. Paste your free key from Google AI Studio above.");
       }
@@ -135,7 +162,11 @@
     const key = $("geminiKeyInput").value.trim();
     const model = $("geminiModelSelect").value;
     const payload = { gemini_model: model };
-    if (key) payload.gemini_api_key = key;
+    if (key) {
+      payload.gemini_api_key = key;
+      localStorage.setItem("aimusic_gemini_key", key);
+    }
+    localStorage.setItem("aimusic_gemini_model", model);
 
     try {
       const res = await fetch("/api/settings", {
@@ -143,7 +174,7 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       $("geminiKeyInput").value = "";
       setStatus(
         "settingsStatus",
@@ -167,8 +198,8 @@
     $("testGeminiBtn").disabled = true;
     setStatus("settingsStatus", "Testing Gemini API connection...");
     try {
-      const res = await fetch("/api/test-gemini", { method: "POST" });
-      const data = await res.json();
+      const res = await fetch("/api/test-gemini", { method: "POST", headers: aiHeaders() });
+      const data = await parseJsonSafe(res);
       if (!res.ok) throw new Error(data.detail || "Test failed");
       setStatus("settingsStatus", `Connected! Model ${data.model} replied: "${data.reply}".`);
       refreshHealth();
@@ -429,10 +460,10 @@
     try {
       const res = await fetch("/api/ai-remix", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: aiHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({ prompt }),
       });
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       if (!res.ok) throw new Error(data.detail || "AI remix failed");
 
       const s = data.settings;
@@ -766,7 +797,7 @@
       fd.append("params", JSON.stringify(params));
 
       const res = await fetch("/api/remix", { method: "POST", body: fd });
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       if (!res.ok) throw new Error(data.detail || "Remix render failed");
 
       await downloadViaBlob(data.download_url, data.filename);
@@ -851,7 +882,7 @@
       fd.append("preserve_bass", $("preserveBassCheck").checked ? "true" : "false");
 
       const res = await fetch("/api/separate", { method: "POST", body: fd });
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       if (!res.ok) throw new Error(data.detail || "Separation failed");
 
       applyStemsResult(data);
@@ -888,8 +919,8 @@
       fd.append("strength", (parseFloat($("sepStrength").value) / 100).toFixed(2));
       fd.append("preserve_bass", $("preserveBassCheck").checked ? "true" : "false");
 
-      const res = await fetch("/api/auto-karaoke", { method: "POST", body: fd });
-      const data = await res.json();
+      const res = await fetch("/api/auto-karaoke", { method: "POST", headers: aiHeaders(), body: fd });
+      const data = await parseJsonSafe(res);
       if (!res.ok) throw new Error(data.detail || "Auto Karaoke failed");
 
       applyStemsResult(data);
@@ -1010,7 +1041,7 @@
     try {
       const res = await fetch("/api/lyrics", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: aiHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({
           theme,
           language,
@@ -1018,7 +1049,7 @@
           include_romanized: $("romanizedCheck").checked,
         }),
       });
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       if (!res.ok) throw new Error(data.detail || "Lyrics generation failed");
       $("lyricsEditor").value = data.lyrics || "";
       parseLyricsIntoSync(data.lyrics || "");
@@ -1041,10 +1072,10 @@
     try {
       const res = await fetch("/api/translate-lyrics", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: aiHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({ lyrics, target_language: target, mode }),
       });
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       if (!res.ok) throw new Error(data.detail || "Transform failed");
       $("lyricsEditor").value = data.lyrics || "";
       parseLyricsIntoSync(data.lyrics || "");
@@ -1250,7 +1281,7 @@
       fd.append("lines", JSON.stringify(syncLines));
 
       const res = await fetch("/api/karaoke-video", { method: "POST", body: fd });
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       if (!res.ok) throw new Error(data.detail || "Video render failed");
 
       $("videoPreview").src = data.download_url;
