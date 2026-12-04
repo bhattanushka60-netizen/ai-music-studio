@@ -19,7 +19,7 @@ def _call_gemini_parts(
     api_key: str,
     model: str | None = None,
     max_tokens: int = 2048,
-    timeout: int = 45,
+    timeout: int = 90,
 ) -> str:
     """Call Google Gemini generateContent REST API with arbitrary content parts."""
     models_to_try = [model] if model else []
@@ -51,7 +51,9 @@ def _call_gemini_parts(
                 last_error = "Gemini returned an empty response."
                 continue
             out_parts = candidates[0].get("content", {}).get("parts", [])
-            text = "".join(part.get("text", "") for part in out_parts).strip()
+            text = "".join(part.get("text", "") for part in out_parts if not part.get("thought")).strip()
+            if not text:
+                text = "".join(part.get("text", "") for part in out_parts).strip()
             if text:
                 return text
             last_error = "Gemini returned empty text."
