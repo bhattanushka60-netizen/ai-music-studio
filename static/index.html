@@ -54,6 +54,7 @@
         <button id="autoKaraokeTopBtn" class="btn sm" type="button" title="Remove all vocals and auto-add synced lyrics in the song's language">✨ 1-Click Auto Karaoke</button>
         <button id="openStageTopBtn" class="btn secondary sm" type="button">🎤 Karaoke Stage</button>
       </div>
+      <div id="deckLyricStrip" class="deck-lyric-strip hidden" title="Click to open Full-Screen Scrolling Karaoke Stage">♪ Lyrics ready — press Play</div>
     </section>
 
     <!-- Studio Navigation Tabs -->
@@ -197,7 +198,9 @@
 
           <label class="field-label">Separation Engine</label>
           <select id="sepMode">
-            <option value="studio">Studio Spectral AI (Instant · Local)</option>
+            <option value="auto">Auto Best Engine (Neural AI if available, else Full-Kill Spectral)</option>
+            <option value="mdx" id="mdxOpt" disabled>UVR Neural AI (MDX-Net · Local PC)</option>
+            <option value="studio">Studio Spectral AI (Full Vocal Kill)</option>
             <option value="demucs" id="demucsOpt" disabled>Demucs Neural AI (Not installed)</option>
           </select>
 
@@ -273,9 +276,9 @@
           </div>
           <div id="micStatus" class="status-box">Microphone off. Use headphones to prevent speaker feedback.</div>
 
-          <div class="karaoke-inline" style="margin-top:14px">
-            <div id="inlineActiveLine" class="k-active">Your synced lyrics will appear here</div>
-            <div id="inlineNextLine" class="k-next">Go to "Any-Language Lyrics &amp; Sync" to generate or sync lyrics</div>
+          <div id="karaokeScrollBox" class="karaoke-scroll-box" style="margin-top:14px">
+            <div class="k-scroll-line active">Your scrolling karaoke lyrics will appear here</div>
+            <div class="k-scroll-line">Click "✨ 1-Click Auto Karaoke" or generate/paste lyrics to start</div>
           </div>
         </div>
       </div>
@@ -420,9 +423,8 @@
       <button id="closeStageBtn" class="btn secondary sm" type="button">✕ Exit Stage</button>
     </div>
 
-    <div class="stage-center">
-      <div id="stageActiveLine" class="stage-line">Load &amp; sync lyrics to start singing</div>
-      <div id="stageNextLine" class="stage-next"></div>
+    <div id="stageScrollBox" class="stage-scroll-box">
+      <div class="stage-scroll-line active">Load &amp; sync lyrics to start singing</div>
     </div>
 
     <div class="stage-controls">

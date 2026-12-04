@@ -24,6 +24,10 @@ from scipy.ndimage import median_filter
 from scipy.signal import istft, stft
 
 
+MDX_MODEL_PATH = Path(__file__).resolve().parent / "models" / "UVR_MDXNET_1_9703.onnx"
+_MDX_SESS = None
+
+
 def get_ffmpeg() -> str:
     """Return path to the FFmpeg executable."""
     return imageio_ffmpeg.get_ffmpeg_exe()
@@ -32,6 +36,11 @@ def get_ffmpeg() -> str:
 def has_demucs() -> bool:
     """Return True if the demucs package is installed in this environment."""
     return importlib.util.find_spec("demucs") is not None
+
+
+def has_mdx() -> bool:
+    """Return True if onnxruntime and the UVR MDX-Net model are available."""
+    return importlib.util.find_spec("onnxruntime") is not None and MDX_MODEL_PATH.exists()
 
 
 def run_ffmpeg(args: list[str], cwd: str | Path | None = None, timeout: int = 600) -> subprocess.CompletedProcess[str]:
@@ -180,27 +189,34 @@ def compute_spectral_stems(
         harm_ratio = (harm ** 2) / (harm ** 2 + perc ** 2 + eps)
         harm_weight[vocal_band] = 0.42 + 0.58 * harm_ratio
 
-    # Frequency weighting: preserve sub-bass/kick below ~145 Hz and shimmer above ~7.5 kHz
+    # Frequency weighting: preserve sub-bass/kick below ~140 Hz and shimmer above ~7.5 kHz
     freq_weight = np.ones_like(freqs, dtype=np.float32)
     if preserve_bass:
-        low_ramp = np.clip((freqs - 115.0) / 100.0, 0.0, 1.0)
+        low_ramp = np.clip((freqs - 110.0) / 85.0, 0.0, 1.0)
         freq_weight *= 0.5 - 0.5 * np.cos(np.pi * low_ramp)
-    high_ramp = np.clip(1.0 - (freqs - 7200.0) / 3000.0, 0.2, 1.0)
+    high_ramp = np.clip(1.0 - (freqs - 7200.0) / 3000.0, 0.25, 1.0)
     freq_weight *= high_ramp
     freq_weight = freq_weight[:, None]
 
-    strength_clamped = float(np.clip(strength, 0.0, 1.35))
+    strength_clamped = float(np.clip(strength, 0.0, 1.40))
 
     if side_ratio < 0.012:
-        # Mono / dual-mono input: target harmonic vocal formants without muting drums/bass
-        mono_band = ((freqs >= 210.0) & (freqs <= 4400.0)).astype(np.float32)[:, None]
-        vocal_mask = np.clip(harm_weight * mono_band * 0.78 * strength_clamped, 0.0, 0.88)
+        # Mono / dual-mono input: target vocal formants strongly while preserving drums/bass
+        mono_band = ((freqs >= 190.0) & (freqs <= 4800.0)).astype(np.float32)[:, None]
+        vocal_mask = np.clip(harm_weight * mono_band * 0.88 * strength_clamped, 0.0, 0.93)
     else:
-        # Stereo complex coherence captures centered vocals even with moderate stereo reverb
+        # Full vocal kill: high coherence suppresses center vocals completely; protect only sharp drum transients
         denom = (np.abs(z_left) ** 2) + (np.abs(z_right) ** 2) + eps
         coherence = np.clip(2.0 * np.real(z_left * np.conj(z_right)) / denom, 0.0, 1.0)
-        center_score = np.clip((coherence - 0.28) / 0.55, 0.0, 1.0) ** 0.85
-        vocal_mask = np.clip(center_score * harm_weight * freq_weight * strength_clamped, 0.0, 0.992)
+        center_score = np.clip((coherence - 0.22) / 0.50, 0.0, 1.0) ** 0.75
+        # Only soften cut on strong percussive drum hits (harm_weight < 0.55)
+        transient_guard = np.where(harm_weight < 0.55, 0.72, 1.0).astype(np.float32)
+        vocal_mask = np.clip(center_score * transient_guard * freq_weight * strength_clamped, 0.0, 0.996)
+
+        # Suppress residual stereo vocal reverb tails in 260 Hz - 3800 Hz when center vocal is active
+        reverb_band = ((freqs >= 260.0) & (freqs <= 3800.0)).astype(np.float32)[:, None]
+        side_atten = 1.0 - np.clip(0.42 * center_score * reverb_band * min(strength_clamped, 1.15), 0.0, 0.55)
+        side = side * side_atten
 
     z_vocals_mid = mid * vocal_mask
     z_inst_mid = mid * (1.0 - vocal_mask)
@@ -312,6 +328,143 @@ def separate_vocals_spectral(
     return {"instrumental": inst_final, "vocals": voc_final, "zip": zip_path}
 
 
+def _get_mdx_session():
+    """Load and cache the UVR MDX-Net ONNX InferenceSession."""
+    global _MDX_SESS
+    if _MDX_SESS is None:
+        import onnxruntime as ort
+
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = min(4, max(1, os.cpu_count() or 2))
+        opts.inter_op_num_threads = 1
+        _MDX_SESS = ort.InferenceSession(str(MDX_MODEL_PATH), sess_options=opts, providers=["CPUExecutionProvider"])
+    return _MDX_SESS
+
+
+def separate_vocals_mdx(
+    input_path: str | Path,
+    out_dir: str | Path,
+    out_format: str = "mp3",
+    clean_residual: bool = True,
+) -> dict[str, Path]:
+    """Run neural AI vocal separation using UVR MDX-Net (ONNX Runtime) for studio-clean karaoke."""
+    if not has_mdx():
+        raise RuntimeError("ONNX Runtime or UVR MDX-Net model is not installed.")
+
+    n_fft = 6144
+    hop = 1024
+    dim_f = 2048
+    dim_t = 256
+    compensate = 1.035
+    chunk_samples = (dim_t - 1) * hop  # 261120
+    half_pad = n_fft // 2  # 3072
+    step = chunk_samples // 2  # 130560
+    keep_start = chunk_samples // 4  # 65280
+    win = np.hanning(n_fft + 1)[:-1].astype(np.float32)
+    win_sq = win * win
+
+    sess = _get_mdx_session()
+    out_path = Path(out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+
+    def _run_chunk(stereo_chunk: np.ndarray) -> np.ndarray:
+        padded = np.pad(stereo_chunk, ((0, 0), (half_pad, half_pad)), mode="constant")
+        frames = np.lib.stride_tricks.sliding_window_view(padded, n_fft, axis=1)[:, ::hop, :]
+        spec = np.fft.rfft(frames * win[None, None, :], axis=-1)
+        spec = np.transpose(spec, (0, 2, 1))  # (2, 3073, 256)
+        crop = spec[:, :dim_f, :]
+        x_in = np.stack([crop[0].real, crop[0].imag, crop[1].real, crop[1].imag], axis=0)[None, ...].astype(np.float32)
+        pred = sess.run(None, {"input": x_in})[0][0]
+
+        voc_spec = np.zeros_like(spec)
+        voc_spec[0, :dim_f, :] = pred[0] + 1j * pred[1]
+        voc_spec[1, :dim_f, :] = pred[2] + 1j * pred[3]
+
+        t_frames = np.fft.irfft(np.transpose(voc_spec, (0, 2, 1)), n=n_fft, axis=-1).astype(np.float32) * win[None, None, :]
+        out_len = chunk_samples + 2 * half_pad
+        out_buf = np.zeros((2, out_len), dtype=np.float32)
+        w_sum = np.zeros(out_len, dtype=np.float32)
+        for i in range(dim_t):
+            s = i * hop
+            out_buf[:, s : s + n_fft] += t_frames[:, i, :]
+            w_sum[s : s + n_fft] += win_sq
+        out_buf /= np.maximum(w_sum[None, :], 1e-8)
+        return out_buf[:, half_pad : half_pad + chunk_samples] * compensate
+
+    with tempfile.TemporaryDirectory(prefix="aimusic-mdx-") as tmp:
+        tmp_dir = Path(tmp)
+        src_wav = tmp_dir / "source.wav"
+        decode_to_wav(input_path, src_wav, sample_rate=44100)
+
+        inst_wav = tmp_dir / "instrumental.wav"
+        voc_wav = tmp_dir / "vocals.wav"
+
+        with wave.open(str(src_wav), "rb") as wf_in:
+            sr = wf_in.getframerate()
+            channels = wf_in.getnchannels()
+            total_frames = wf_in.getnframes()
+
+            wf_inst = wave.open(str(inst_wav), "wb")
+            wf_inst.setnchannels(2)
+            wf_inst.setsampwidth(2)
+            wf_inst.setframerate(sr)
+
+            wf_voc = wave.open(str(voc_wav), "wb")
+            wf_voc.setnchannels(2)
+            wf_voc.setsampwidth(2)
+            wf_voc.setframerate(sr)
+
+            try:
+                for pos in range(0, total_frames, step):
+                    # Read [pos - keep_start, pos - keep_start + chunk_samples)
+                    win_start = pos - keep_start
+                    win_end = win_start + chunk_samples
+                    read_start = max(0, win_start)
+                    read_end = min(total_frames, win_end)
+                    wf_in.setpos(read_start)
+                    raw = wf_in.readframes(read_end - read_start)
+                    arr = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+                    if channels == 1:
+                        seg = np.stack([arr, arr], axis=0)
+                    else:
+                        seg = arr.reshape(-1, channels)[:, :2].T
+
+                    pad_l = read_start - win_start
+                    pad_r = win_end - read_end
+                    if pad_l > 0 or pad_r > 0:
+                        seg = np.pad(seg, ((0, 0), (pad_l, pad_r)), mode="constant")
+
+                    voc_chunk = _run_chunk(seg)
+                    inst_chunk = seg - voc_chunk
+
+                    valid_len = min(step, total_frames - pos)
+                    voc_valid = voc_chunk[:, keep_start : keep_start + valid_len].T
+                    inst_valid = inst_chunk[:, keep_start : keep_start + valid_len].T
+
+                    if clean_residual:
+                        inst_valid, _ = compute_spectral_stems(inst_valid, sr, strength=0.35, preserve_bass=True)
+
+                    wf_inst.writeframes((np.clip(inst_valid, -0.98, 0.98) * 32767.0).astype(np.int16).tobytes())
+                    wf_voc.writeframes((np.clip(voc_valid, -0.98, 0.98) * 32767.0).astype(np.int16).tobytes())
+            finally:
+                wf_inst.close()
+                wf_voc.close()
+                gc.collect()
+
+        fmt = "wav" if out_format.lower() == "wav" else "mp3"
+        inst_final = out_path / f"instrumental.{fmt}"
+        voc_final = out_path / f"vocals.{fmt}"
+        encode_audio(inst_wav, inst_final, fmt=fmt)
+        encode_audio(voc_wav, voc_final, fmt=fmt)
+
+        zip_path = out_path / "AI_Music_Stems.zip"
+        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.write(inst_final, inst_final.name)
+            zf.write(voc_final, voc_final.name)
+
+    return {"instrumental": inst_final, "vocals": voc_final, "zip": zip_path}
+
+
 def separate_vocals_demucs(
     input_path: str | Path,
     out_dir: str | Path,
@@ -354,6 +507,143 @@ def separate_vocals_demucs(
         voc_final = out_path / f"vocals.{fmt}"
         encode_audio(no_voc_candidates[0], inst_final, fmt=fmt)
         encode_audio(voc_candidates[0], voc_final, fmt=fmt)
+
+        zip_path = out_path / "AI_Music_Stems.zip"
+        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.write(inst_final, inst_final.name)
+            zf.write(voc_final, voc_final.name)
+
+    return {"instrumental": inst_final, "vocals": voc_final, "zip": zip_path}
+
+
+def _get_mdx_session():
+    """Load and cache the UVR MDX-Net ONNX InferenceSession."""
+    global _MDX_SESS
+    if _MDX_SESS is None:
+        import onnxruntime as ort
+
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = min(4, max(1, os.cpu_count() or 2))
+        opts.inter_op_num_threads = 1
+        _MDX_SESS = ort.InferenceSession(str(MDX_MODEL_PATH), sess_options=opts, providers=["CPUExecutionProvider"])
+    return _MDX_SESS
+
+
+def separate_vocals_mdx(
+    input_path: str | Path,
+    out_dir: str | Path,
+    out_format: str = "mp3",
+    clean_residual: bool = True,
+) -> dict[str, Path]:
+    """Run neural AI vocal separation using UVR MDX-Net (ONNX Runtime) for studio-clean karaoke."""
+    if not has_mdx():
+        raise RuntimeError("ONNX Runtime or UVR MDX-Net model is not installed.")
+
+    n_fft = 6144
+    hop = 1024
+    dim_f = 2048
+    dim_t = 256
+    compensate = 1.035
+    chunk_samples = (dim_t - 1) * hop  # 261120
+    half_pad = n_fft // 2  # 3072
+    step = chunk_samples // 2  # 130560
+    keep_start = chunk_samples // 4  # 65280
+    win = np.hanning(n_fft + 1)[:-1].astype(np.float32)
+    win_sq = win * win
+
+    sess = _get_mdx_session()
+    out_path = Path(out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+
+    def _run_chunk(stereo_chunk: np.ndarray) -> np.ndarray:
+        padded = np.pad(stereo_chunk, ((0, 0), (half_pad, half_pad)), mode="constant")
+        frames = np.lib.stride_tricks.sliding_window_view(padded, n_fft, axis=1)[:, ::hop, :]
+        spec = np.fft.rfft(frames * win[None, None, :], axis=-1)
+        spec = np.transpose(spec, (0, 2, 1))  # (2, 3073, 256)
+        crop = spec[:, :dim_f, :]
+        x_in = np.stack([crop[0].real, crop[0].imag, crop[1].real, crop[1].imag], axis=0)[None, ...].astype(np.float32)
+        pred = sess.run(None, {"input": x_in})[0][0]
+
+        voc_spec = np.zeros_like(spec)
+        voc_spec[0, :dim_f, :] = pred[0] + 1j * pred[1]
+        voc_spec[1, :dim_f, :] = pred[2] + 1j * pred[3]
+
+        t_frames = np.fft.irfft(np.transpose(voc_spec, (0, 2, 1)), n=n_fft, axis=-1).astype(np.float32) * win[None, None, :]
+        out_len = chunk_samples + 2 * half_pad
+        out_buf = np.zeros((2, out_len), dtype=np.float32)
+        w_sum = np.zeros(out_len, dtype=np.float32)
+        for i in range(dim_t):
+            s = i * hop
+            out_buf[:, s : s + n_fft] += t_frames[:, i, :]
+            w_sum[s : s + n_fft] += win_sq
+        out_buf /= np.maximum(w_sum[None, :], 1e-8)
+        return out_buf[:, half_pad : half_pad + chunk_samples] * compensate
+
+    with tempfile.TemporaryDirectory(prefix="aimusic-mdx-") as tmp:
+        tmp_dir = Path(tmp)
+        src_wav = tmp_dir / "source.wav"
+        decode_to_wav(input_path, src_wav, sample_rate=44100)
+
+        inst_wav = tmp_dir / "instrumental.wav"
+        voc_wav = tmp_dir / "vocals.wav"
+
+        with wave.open(str(src_wav), "rb") as wf_in:
+            sr = wf_in.getframerate()
+            channels = wf_in.getnchannels()
+            total_frames = wf_in.getnframes()
+
+            wf_inst = wave.open(str(inst_wav), "wb")
+            wf_inst.setnchannels(2)
+            wf_inst.setsampwidth(2)
+            wf_inst.setframerate(sr)
+
+            wf_voc = wave.open(str(voc_wav), "wb")
+            wf_voc.setnchannels(2)
+            wf_voc.setsampwidth(2)
+            wf_voc.setframerate(sr)
+
+            try:
+                for pos in range(0, total_frames, step):
+                    # Read [pos - keep_start, pos - keep_start + chunk_samples)
+                    win_start = pos - keep_start
+                    win_end = win_start + chunk_samples
+                    read_start = max(0, win_start)
+                    read_end = min(total_frames, win_end)
+                    wf_in.setpos(read_start)
+                    raw = wf_in.readframes(read_end - read_start)
+                    arr = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+                    if channels == 1:
+                        seg = np.stack([arr, arr], axis=0)
+                    else:
+                        seg = arr.reshape(-1, channels)[:, :2].T
+
+                    pad_l = read_start - win_start
+                    pad_r = win_end - read_end
+                    if pad_l > 0 or pad_r > 0:
+                        seg = np.pad(seg, ((0, 0), (pad_l, pad_r)), mode="constant")
+
+                    voc_chunk = _run_chunk(seg)
+                    inst_chunk = seg - voc_chunk
+
+                    valid_len = min(step, total_frames - pos)
+                    voc_valid = voc_chunk[:, keep_start : keep_start + valid_len].T
+                    inst_valid = inst_chunk[:, keep_start : keep_start + valid_len].T
+
+                    if clean_residual:
+                        inst_valid, _ = compute_spectral_stems(inst_valid, sr, strength=0.35, preserve_bass=True)
+
+                    wf_inst.writeframes((np.clip(inst_valid, -0.98, 0.98) * 32767.0).astype(np.int16).tobytes())
+                    wf_voc.writeframes((np.clip(voc_valid, -0.98, 0.98) * 32767.0).astype(np.int16).tobytes())
+            finally:
+                wf_inst.close()
+                wf_voc.close()
+                gc.collect()
+
+        fmt = "wav" if out_format.lower() == "wav" else "mp3"
+        inst_final = out_path / f"instrumental.{fmt}"
+        voc_final = out_path / f"vocals.{fmt}"
+        encode_audio(inst_wav, inst_final, fmt=fmt)
+        encode_audio(voc_wav, voc_final, fmt=fmt)
 
         zip_path = out_path / "AI_Music_Stems.zip"
         with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
@@ -493,9 +783,10 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Title,Segoe UI,34,&H00E8E2FF,&H000000FF,&H00120E24,&H80000000,-1,0,0,0,100,100,1,0,1,2,1,8,48,48,36,1
-Style: Active,Segoe UI,52,&H00D4F725,&H008C5CF6,&H00100D1E,&H88000000,-1,0,0,0,100,100,0,0,1,3,2,5,64,64,40,1
-Style: Next,Segoe UI,32,&H66DDD8F8,&H000000FF,&H00100D1E,&H66000000,0,0,0,0,100,100,0,0,1,2,1,2,64,64,135,1
+Style: Title,Segoe UI,30,&H00E8E2FF,&H000000FF,&H00120E24,&H80000000,-1,0,0,0,100,100,1,0,1,2,1,8,48,48,28,1
+Style: Prev,Segoe UI,30,&H889994B8,&H000000FF,&H00100D1E,&H44000000,0,0,0,0,100,100,0,0,1,2,0,8,64,64,175,1
+Style: Active,Segoe UI,52,&H00D4F725,&H008C5CF6,&H00100D1E,&H88000000,-1,0,0,0,100,100,0,0,1,3,2,5,64,64,35,1
+Style: Next,Segoe UI,32,&H66DDD8F8,&H000000FF,&H00100D1E,&H66000000,0,0,0,0,100,100,0,0,1,2,1,2,64,64,140,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -518,6 +809,12 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         else:
             end = max(start + 4.0, duration)
 
+        if idx > 0:
+            prev_text = _ass_escape(str(sorted_lines[idx - 1]["text"]).strip())
+            events.append(
+                f"Dialogue: 1,{_format_ass_time(start)},{_format_ass_time(end)},Prev,,0,0,0,,{prev_text}"
+            )
+
         text = _ass_escape(str(item["text"]).strip())
         events.append(
             f"Dialogue: 2,{_format_ass_time(start)},{_format_ass_time(end)},Active,,0,0,0,,{{\\fad(120,120)}}{text}"
@@ -526,7 +823,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         if idx + 1 < len(sorted_lines):
             next_text = _ass_escape(str(sorted_lines[idx + 1]["text"]).strip())
             events.append(
-                f"Dialogue: 1,{_format_ass_time(start)},{_format_ass_time(end)},Next,,0,0,0,,Next: {next_text}"
+                f"Dialogue: 1,{_format_ass_time(start)},{_format_ass_time(end)},Next,,0,0,0,,{next_text}"
             )
 
     Path(out_ass_path).write_text(header + "\n".join(events) + "\n", encoding="utf-8-sig")

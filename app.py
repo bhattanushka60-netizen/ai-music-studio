@@ -12,6 +12,7 @@ import os
 import re
 import shutil
 import socket
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -166,6 +167,7 @@ def health():
             "status": "ok",
             "app": "AI Music Studio",
             "ffmpeg": "ready",
+            "mdx_neural": "ready" if audio_engine.has_mdx() else "unavailable",
             "spectral_separation": "ready",
             "demucs": "installed" if audio_engine.has_demucs() else "optional (not installed)",
             "lyrics": "Gemini API configured" if key else "Gemini API key not set (manual/offline mode active)",
@@ -326,6 +328,129 @@ def api_test_gemini():
         return jsonify({"detail": f"Gemini test failed: {exc}"}), 502
 
 
+def _write_job_status(job_dir: Path, payload: dict[str, Any]) -> None:
+    """Persist background job progress/result atomically as JSON."""
+    tmp_file = job_dir / "status.tmp.json"
+    final_file = job_dir / "status.json"
+    tmp_file.write_text(json.dumps(payload), encoding="utf-8")
+    tmp_file.replace(final_file)
+
+
+def _select_and_separate(
+    input_path: Path,
+    job_dir: Path,
+    mode: str,
+    out_format: str,
+    strength: float,
+    preserve_bass: bool,
+) -> tuple[dict[str, Path], str]:
+    """Run the selected vocal separation engine (MDX-Net neural, Demucs, or streaming spectral)."""
+    if mode in ("auto", "mdx") and audio_engine.has_mdx():
+        return audio_engine.separate_vocals_mdx(input_path, job_dir, out_format=out_format), "mdx-neural"
+    if mode == "demucs" and audio_engine.has_demucs():
+        return audio_engine.separate_vocals_demucs(input_path, job_dir, out_format=out_format), "demucs"
+    return (
+        audio_engine.separate_vocals_spectral(
+            input_path,
+            job_dir,
+            strength=strength,
+            preserve_bass=preserve_bass,
+            out_format=out_format,
+        ),
+        "studio-spectral",
+    )
+
+
+def _build_stems_payload(job_dir: Path, stems: dict[str, Path], used_mode: str, out_format: str) -> dict[str, Any]:
+    """Construct standard JSON response for separated stems."""
+    job_id = job_dir.name
+    return {
+        "success": True,
+        "job_id": job_id,
+        "mode": used_mode,
+        "format": out_format,
+        "duration": round(audio_engine.probe_duration(stems["instrumental"]), 2),
+        "instrumental_url": f"/api/jobs/{job_id}/{stems['instrumental'].name}",
+        "vocals_url": f"/api/jobs/{job_id}/{stems['vocals'].name}",
+        "zip_url": f"/api/jobs/{job_id}/{stems['zip'].name}",
+    }
+
+
+def _execute_auto_karaoke(
+    input_path: Path,
+    job_dir: Path,
+    mode: str,
+    out_format: str,
+    strength: float,
+    preserve_bass: bool,
+    active_key: str,
+    active_model: str,
+    update_status: bool = False,
+) -> dict[str, Any]:
+    """Separate vocals and transcribe synced same-language lyrics via Gemini."""
+    if update_status:
+        _write_job_status(job_dir, {"status": "processing", "message": "Removing vocals from audio..."})
+
+    stems, used_mode = _select_and_separate(input_path, job_dir, mode, out_format, strength, preserve_bass)
+    payload = _build_stems_payload(job_dir, stems, used_mode, out_format)
+    duration = payload["duration"]
+
+    lyrics_status = "ok"
+    lyrics_note = ""
+    detected_language = ""
+    detected_title = ""
+    lines: list[dict[str, Any]] = []
+    lrc_text = ""
+
+    if not active_key:
+        lyrics_status = "no_key"
+        lyrics_note = "Vocals removed! Add your free Gemini API key in Settings to auto-transcribe lyrics in the song's language."
+    else:
+        if update_status:
+            _write_job_status(job_dir, {"status": "processing", "message": "Listening to song & syncing lyrics..."})
+        try:
+            ai_clip = job_dir / "ai_clip.mp3"
+            audio_engine.prepare_ai_audio_clip(input_path, ai_clip)
+            tr = gemini_client.transcribe_song_lyrics(
+                ai_clip, duration=duration, api_key=active_key, model=active_model
+            )
+            detected_language = tr.get("language", "")
+            detected_title = tr.get("title", "")
+            lines = tr.get("lines") or []
+            lrc_text = tr.get("lrc_text", "")
+            if not lines:
+                lyrics_status = "no_vocals"
+                lyrics_note = "Vocals removed, and no sung lyrics were detected (instrumental track)."
+            else:
+                lyrics_note = f"Auto-detected {detected_language} and synced {len(lines)} lyric lines!"
+        except Exception as exc:
+            lyrics_status = "error"
+            lyrics_note = f"Vocals removed, but auto-lyrics failed: {exc}"
+
+    payload.update(
+        {
+            "lyrics_status": lyrics_status,
+            "lyrics_note": lyrics_note,
+            "language": detected_language,
+            "title": detected_title,
+            "lines": lines,
+            "lrc_text": lrc_text,
+        }
+    )
+    return payload
+
+
+@app.route("/api/job-status/<job_id>", methods=["GET"])
+def api_job_status(job_id: str):
+    """Poll background separation or auto-karaoke job progress."""
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{4,32}", job_id):
+        return jsonify({"detail": "Invalid job ID."}), 400
+    status_file = (JOBS_DIR / job_id / "status.json").resolve()
+    if not status_file.exists() or status_file.parent.parent != JOBS_DIR.resolve():
+        return jsonify({"detail": "Job not found."}), 404
+    return jsonify(json.loads(status_file.read_text(encoding="utf-8")))
+
+
 @app.route("/api/separate", methods=["POST", "OPTIONS"])
 def api_separate():
     """Separate vocals and instrumental for karaoke building."""
@@ -337,42 +462,31 @@ def api_separate():
     except ValueError as exc:
         return jsonify({"detail": str(exc)}), 400
 
-    mode = str(request.form.get("mode", "studio")).lower()
+    mode = str(request.form.get("mode", "auto")).lower()
     out_format = "wav" if str(request.form.get("format", "mp3")).lower() == "wav" else "mp3"
-    strength = float(request.form.get("strength", 1.0))
+    strength = float(request.form.get("strength", 1.15))
     preserve_bass = str(request.form.get("preserve_bass", "true")).lower() != "false"
     response_type = str(request.form.get("response_type", "json")).lower()
+    run_async = str(request.form.get("async", "0")) == "1"
+
+    if run_async and response_type != "zip":
+        _write_job_status(job_dir, {"status": "processing", "message": "Removing vocals..."})
+
+        def _worker():
+            try:
+                stems, used_mode = _select_and_separate(input_path, job_dir, mode, out_format, strength, preserve_bass)
+                _write_job_status(job_dir, {"status": "done", "result": _build_stems_payload(job_dir, stems, used_mode, out_format)})
+            except Exception as exc:
+                _write_job_status(job_dir, {"status": "error", "detail": f"Separation failed: {exc}"})
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return jsonify({"status": "processing", "job_id": job_dir.name}), 202
 
     try:
-        if mode == "demucs" and audio_engine.has_demucs():
-            stems = audio_engine.separate_vocals_demucs(input_path, job_dir, out_format=out_format)
-            used_mode = "demucs"
-        else:
-            stems = audio_engine.separate_vocals_spectral(
-                input_path,
-                job_dir,
-                strength=strength,
-                preserve_bass=preserve_bass,
-                out_format=out_format,
-            )
-            used_mode = "studio-spectral"
-
+        stems, used_mode = _select_and_separate(input_path, job_dir, mode, out_format, strength, preserve_bass)
         if response_type == "zip":
             return send_file(stems["zip"], mimetype="application/zip", as_attachment=True, download_name="AI_Music_Stems.zip")
-
-        job_id = job_dir.name
-        return jsonify(
-            {
-                "success": True,
-                "job_id": job_id,
-                "mode": used_mode,
-                "format": out_format,
-                "duration": round(audio_engine.probe_duration(stems["instrumental"]), 2),
-                "instrumental_url": f"/api/jobs/{job_id}/{stems['instrumental'].name}",
-                "vocals_url": f"/api/jobs/{job_id}/{stems['vocals'].name}",
-                "zip_url": f"/api/jobs/{job_id}/{stems['zip'].name}",
-            }
-        )
+        return jsonify(_build_stems_payload(job_dir, stems, used_mode, out_format))
     except Exception as exc:
         return jsonify({"detail": f"Separation failed: {exc}"}), 500
 
@@ -391,76 +505,32 @@ def api_auto_karaoke():
     out_format = "wav" if str(request.form.get("format", "mp3")).lower() == "wav" else "mp3"
     strength = float(request.form.get("strength", 1.15))
     preserve_bass = str(request.form.get("preserve_bass", "true")).lower() != "false"
-    mode = str(request.form.get("mode", "studio")).lower()
+    mode = str(request.form.get("mode", "auto")).lower()
+    run_async = str(request.form.get("async", "0")) == "1"
+    active_key = _req_gemini_key()
+    active_model = _req_gemini_model()
+
+    if run_async:
+        _write_job_status(job_dir, {"status": "processing", "message": "Starting vocal removal & AI lyric sync..."})
+
+        def _worker():
+            try:
+                result = _execute_auto_karaoke(
+                    input_path, job_dir, mode, out_format, strength, preserve_bass, active_key, active_model, update_status=True
+                )
+                _write_job_status(job_dir, {"status": "done", "result": result})
+            except Exception as exc:
+                _write_job_status(job_dir, {"status": "error", "detail": f"Auto Karaoke failed: {exc}"})
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return jsonify({"status": "processing", "job_id": job_dir.name}), 202
 
     try:
-        if mode == "demucs" and audio_engine.has_demucs():
-            stems = audio_engine.separate_vocals_demucs(input_path, job_dir, out_format=out_format)
-            used_mode = "demucs"
-        else:
-            stems = audio_engine.separate_vocals_spectral(
-                input_path,
-                job_dir,
-                strength=strength,
-                preserve_bass=preserve_bass,
-                out_format=out_format,
-            )
-            used_mode = "studio-spectral"
+        return jsonify(
+            _execute_auto_karaoke(input_path, job_dir, mode, out_format, strength, preserve_bass, active_key, active_model)
+        )
     except Exception as exc:
-        return jsonify({"detail": f"Vocal removal failed: {exc}"}), 500
-
-    duration = round(audio_engine.probe_duration(stems["instrumental"]), 2)
-    job_id = job_dir.name
-
-    lyrics_status = "ok"
-    lyrics_note = ""
-    detected_language = ""
-    detected_title = ""
-    lines: list[dict[str, Any]] = []
-    lrc_text = ""
-
-    active_key = _req_gemini_key()
-    if not active_key:
-        lyrics_status = "no_key"
-        lyrics_note = "Vocals removed! Add your free Gemini API key in Settings to auto-transcribe lyrics in the song's language."
-    else:
-        try:
-            ai_clip = job_dir / "ai_clip.mp3"
-            audio_engine.prepare_ai_audio_clip(input_path, ai_clip)
-            tr = gemini_client.transcribe_song_lyrics(
-                ai_clip, duration=duration, api_key=active_key, model=_req_gemini_model()
-            )
-            detected_language = tr.get("language", "")
-            detected_title = tr.get("title", "")
-            lines = tr.get("lines") or []
-            lrc_text = tr.get("lrc_text", "")
-            if not lines:
-                lyrics_status = "no_vocals"
-                lyrics_note = "Vocals removed, and no sung lyrics were detected (instrumental track)."
-            else:
-                lyrics_note = f"Auto-detected {detected_language} and synced {len(lines)} lyric lines!"
-        except Exception as exc:
-            lyrics_status = "error"
-            lyrics_note = f"Vocals removed, but auto-lyrics failed: {exc}"
-
-    return jsonify(
-        {
-            "success": True,
-            "job_id": job_id,
-            "mode": used_mode,
-            "format": out_format,
-            "duration": duration,
-            "instrumental_url": f"/api/jobs/{job_id}/{stems['instrumental'].name}",
-            "vocals_url": f"/api/jobs/{job_id}/{stems['vocals'].name}",
-            "zip_url": f"/api/jobs/{job_id}/{stems['zip'].name}",
-            "lyrics_status": lyrics_status,
-            "lyrics_note": lyrics_note,
-            "language": detected_language,
-            "title": detected_title,
-            "lines": lines,
-            "lrc_text": lrc_text,
-        }
-    )
+        return jsonify({"detail": f"Auto Karaoke failed: {exc}"}), 500
 
 
 @app.route("/api/remix", methods=["POST", "OPTIONS"])

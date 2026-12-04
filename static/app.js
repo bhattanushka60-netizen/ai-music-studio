@@ -26,6 +26,7 @@
   // Synced Lyrics State
   let syncLines = []; // [{ time: number|null, text: string }]
   let tapCursor = 0;
+  let lastActiveLyricIdx = -2;
 
   const PRESETS = {
     clean:     { bass: 0, mid: 0, treble: 0, tempo: 1.0,  pitch: 0,  vocalCut: 0,  reverb: 5,  echo: 0,  spatial: 0,  preservePitch: true },
@@ -120,6 +121,11 @@
         $("pillGemini").className = "pill warn";
       }
 
+      if (data.mdx_neural === "ready") {
+        $("mdxOpt").disabled = false;
+        $("mdxOpt").textContent = "UVR Neural AI (MDX-Net · Full Vocal Kill)";
+      }
+
       if (data.demucs === "installed") {
         $("demucsOpt").disabled = false;
         $("demucsOpt").textContent = "Demucs Neural AI (Installed)";
@@ -128,6 +134,7 @@
       $("diagBox").textContent = [
         `Status: ${data.status}`,
         `FFmpeg Engine: ${data.ffmpeg}`,
+        `Neural AI (MDX-Net): ${data.mdx_neural || "unavailable"}`,
         `Spectral Karaoke: ${data.spectral_separation}`,
         `Demucs Neural AI: ${data.demucs}`,
         `Gemini Model: ${data.gemini_model}`,
@@ -864,6 +871,18 @@
     $("stemsResult").classList.remove("hidden");
   }
 
+  async function pollJobStatus(jobId, statusId) {
+    for (let attempt = 0; attempt < 240; attempt++) {
+      await new Promise((r) => setTimeout(r, 1500));
+      const res = await fetch(`/api/job-status/${jobId}`);
+      const st = await parseJsonSafe(res);
+      if (st.status === "done") return st.result;
+      if (st.status === "error") throw new Error(st.detail || "Job failed");
+      if (st.message) setStatus(statusId, st.message);
+    }
+    throw new Error("Processing timed out. Please try a shorter track.");
+  }
+
   $("separateBtn").addEventListener("click", async () => {
     if (!currentFileBlob) {
       setStatus("sepStatus", "Load a song at the top first.", true);
@@ -871,7 +890,7 @@
     }
     $("separateBtn").disabled = true;
     $("autoKaraokeBtn").disabled = true;
-    setStatus("sepStatus", "Removing vocals and isolating instrumental... Please wait a few seconds.");
+    setStatus("sepStatus", "Removing vocals and isolating instrumental... Please wait.");
 
     try {
       const fd = new FormData();
@@ -880,10 +899,12 @@
       fd.append("format", $("sepFormat").value);
       fd.append("strength", (parseFloat($("sepStrength").value) / 100).toFixed(2));
       fd.append("preserve_bass", $("preserveBassCheck").checked ? "true" : "false");
+      fd.append("async", "1");
 
       const res = await fetch("/api/separate", { method: "POST", body: fd });
-      const data = await parseJsonSafe(res);
-      if (!res.ok) throw new Error(data.detail || "Separation failed");
+      const init = await parseJsonSafe(res);
+      if (!res.ok) throw new Error(init.detail || "Separation failed");
+      const data = init.status === "processing" ? await pollJobStatus(init.job_id, "sepStatus") : init;
 
       applyStemsResult(data);
       setStatus("sepStatus", `Stems ready (${data.mode})! Preview below or load Instrumental into Studio Deck.`);
@@ -918,10 +939,12 @@
       fd.append("format", $("sepFormat").value);
       fd.append("strength", (parseFloat($("sepStrength").value) / 100).toFixed(2));
       fd.append("preserve_bass", $("preserveBassCheck").checked ? "true" : "false");
+      fd.append("async", "1");
 
       const res = await fetch("/api/auto-karaoke", { method: "POST", headers: aiHeaders(), body: fd });
-      const data = await parseJsonSafe(res);
-      if (!res.ok) throw new Error(data.detail || "Auto Karaoke failed");
+      const init = await parseJsonSafe(res);
+      if (!res.ok) throw new Error(init.detail || "Auto Karaoke failed");
+      const data = init.status === "processing" ? await pollJobStatus(init.job_id, "sepStatus") : init;
 
       applyStemsResult(data);
       await loadStemUrlIntoDeck(data.instrumental_url, `Karaoke_${currentFileName.replace(/\.[^.]+$/, "")}.${data.format}`);
@@ -933,7 +956,7 @@
         $("lyricsEditor").value = data.lrc_text;
         parseLyricsIntoSync(data.lrc_text);
         setStatus("lyricsStatus", `Auto-transcribed ${data.lines.length} synced lines in ${data.language || "song language"}!`);
-        setStatus("sepStatus", `Karaoke Ready! Vocals removed & ${data.lines.length} ${data.language || ""} lyrics synced. Press ▶ Play to sing!`);
+        setStatus("sepStatus", `Karaoke Ready (${data.mode})! Vocals removed & ${data.lines.length} ${data.language || ""} scrolling lyrics synced. Press ▶ Play to sing!`);
       } else {
         setStatus("sepStatus", data.lyrics_note || "Vocals removed and Karaoke Instrumental loaded! Press ▶ Play to sing.");
       }
@@ -1118,10 +1141,63 @@
       return { time: null, text: line };
     }).filter((item) => item.text);
 
+    // Auto-distribute timestamps if plain lyrics were pasted so scrolling always works
+    if (syncLines.length > 0 && syncLines.every((l) => l.time === null)) {
+      const dur = $("player").duration || Math.max(20, syncLines.length * 3.5);
+      const step = Math.max(1.2, (dur - 1.5) / syncLines.length);
+      syncLines.forEach((item, idx) => {
+        item.time = Number((0.8 + idx * step).toFixed(2));
+      });
+    }
+
     tapCursor = 0;
+    lastActiveLyricIdx = -2;
     renderSyncList();
+    renderScrollingKaraoke();
     updateKaraokeDisplay($("player").currentTime || 0);
   }
+
+  function renderScrollingKaraoke() {
+    const inlineBox = $("karaokeScrollBox");
+    const stageBox = $("stageScrollBox");
+    const strip = $("deckLyricStrip");
+
+    if (!syncLines.length) {
+      inlineBox.innerHTML = '<div class="k-scroll-line active">Your scrolling karaoke lyrics will appear here</div><div class="k-scroll-line">Click "✨ 1-Click Auto Karaoke" or generate/paste lyrics to start</div>';
+      stageBox.innerHTML = '<div class="stage-scroll-line active">Load &amp; sync lyrics to start singing</div>';
+      strip.classList.add("hidden");
+      return;
+    }
+
+    strip.classList.remove("hidden");
+    inlineBox.innerHTML = syncLines
+      .map((item, idx) => `<div class="k-scroll-line" data-idx="${idx}">${escapeHtml(item.text)}</div>`)
+      .join("");
+    stageBox.innerHTML = syncLines
+      .map((item, idx) => `<div class="stage-scroll-line" data-idx="${idx}">${escapeHtml(item.text)}</div>`)
+      .join("");
+  }
+
+  function seekToLyricIndex(idx) {
+    const item = syncLines[idx];
+    if (item && item.time !== null && $("player").src) {
+      $("player").currentTime = item.time;
+    }
+  }
+
+  $("karaokeScrollBox").addEventListener("click", (e) => {
+    const row = e.target.closest(".k-scroll-line[data-idx]");
+    if (row) seekToLyricIndex(parseInt(row.dataset.idx, 10));
+  });
+
+  $("stageScrollBox").addEventListener("click", (e) => {
+    const row = e.target.closest(".stage-scroll-line[data-idx]");
+    if (row) seekToLyricIndex(parseInt(row.dataset.idx, 10));
+  });
+
+  $("deckLyricStrip").addEventListener("click", () => {
+    $("openStageTopBtn").click();
+  });
 
   function renderSyncList(activeIdx = -1) {
     const box = $("syncList");
@@ -1143,35 +1219,42 @@
   }
 
   function updateKaraokeDisplay(currentSec) {
-    const stamped = syncLines.filter((l) => l.time !== null);
-    if (!stamped.length) {
-      const fallback = syncLines[0]?.text || "Your synced lyrics will appear here";
-      const next = syncLines[1]?.text || "";
-      $("inlineActiveLine").textContent = fallback;
-      $("inlineNextLine").textContent = next;
-      $("stageActiveLine").textContent = fallback;
-      $("stageNextLine").textContent = next;
-      return;
-    }
+    if (!syncLines.length) return;
 
     let activeIdx = -1;
     for (let i = 0; i < syncLines.length; i++) {
-      if (syncLines[i].time !== null && syncLines[i].time <= currentSec + 0.08) {
+      if (syncLines[i].time !== null && syncLines[i].time <= currentSec + 0.12) {
         activeIdx = i;
       }
     }
 
     const activeText = activeIdx >= 0 ? syncLines[activeIdx].text : "♪ Instrumental Intro ♪";
-    const nextText = activeIdx + 1 < syncLines.length ? syncLines[activeIdx + 1].text : "";
+    $("deckLyricStrip").textContent = `♪ ${activeText}`;
 
-    $("inlineActiveLine").textContent = activeText;
-    $("inlineNextLine").textContent = nextText ? `Next: ${nextText}` : "";
-    $("stageActiveLine").textContent = activeText;
-    $("stageNextLine").textContent = nextText ? `Next: ${nextText}` : "";
+    if (activeIdx === lastActiveLyricIdx) return;
+    lastActiveLyricIdx = activeIdx;
 
     document.querySelectorAll("#syncList .sync-item").forEach((el, idx) => {
       el.classList.toggle("active", idx === activeIdx);
     });
+
+    const inlineNodes = document.querySelectorAll("#karaokeScrollBox .k-scroll-line");
+    inlineNodes.forEach((el, idx) => {
+      el.classList.toggle("active", idx === activeIdx);
+      el.classList.toggle("past", activeIdx >= 0 && idx < activeIdx);
+    });
+    if (activeIdx >= 0 && inlineNodes[activeIdx]) {
+      inlineNodes[activeIdx].scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+
+    const stageNodes = document.querySelectorAll("#stageScrollBox .stage-scroll-line");
+    stageNodes.forEach((el, idx) => {
+      el.classList.toggle("active", idx === activeIdx);
+      el.classList.toggle("past", activeIdx >= 0 && idx < activeIdx);
+    });
+    if (activeIdx >= 0 && stageNodes[activeIdx]) {
+      stageNodes[activeIdx].scrollIntoView({ behavior: "smooth", block: "center" });
+    }
   }
 
   $("loadSyncBtn").addEventListener("click", () => {
@@ -1298,6 +1381,7 @@
   // ---------- Full-Screen Karaoke Stage ----------
   function openStage() {
     $("stageOverlay").classList.add("open");
+    lastActiveLyricIdx = -2;
     updateKaraokeDisplay($("player").currentTime || 0);
   }
   function closeStage() {

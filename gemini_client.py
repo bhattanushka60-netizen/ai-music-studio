@@ -274,10 +274,10 @@ def transcribe_song_lyrics(
     audio_bytes = Path(audio_mp3_path).read_bytes()
     b64_audio = base64.b64encode(audio_bytes).decode("ascii")
 
-    prompt = """Listen carefully to this audio track.
+    prompt = """Listen carefully to the entire audio track from start to end.
 1. Detect the exact language(s) sung in the song (e.g. Hindi, Marathi, Punjabi, English, Tamil, Telugu, Spanish, Korean, Arabic, Hinglish, etc.).
-2. Transcribe every sung line accurately in the EXACT SAME language and script as the vocals (if mixed like Hindi+English, use natural native/Hinglish script matching the song).
-3. Estimate accurate start timestamps in seconds for each line so it works as synced karaoke.
+2. Transcribe EVERY sung line accurately in the EXACT SAME language and script as the vocals (if mixed like Hindi+English, use natural native/Hinglish script matching the song).
+3. Split lines into short, singable karaoke phrases (4 to 9 words per line) with accurate start timestamps in seconds so scrolling lyrics stay synchronized with the singer throughout the whole song.
 4. If the track is purely instrumental with no vocals, return an empty lines list [].
 
 Return ONLY valid JSON with these exact keys (no markdown, no extra text):
@@ -298,8 +298,8 @@ Return ONLY valid JSON with these exact keys (no markdown, no extra text):
         ],
         key,
         model=model or os.getenv("GEMINI_MODEL") or None,
-        max_tokens=4096,
-        timeout=90,
+        max_tokens=8192,
+        timeout=120,
     )
 
     data = json.loads(_strip_json_fences(raw))
@@ -312,6 +312,12 @@ Return ONLY valid JSON with these exact keys (no markdown, no extra text):
             continue
         t_val = round(_clamp(item.get("time"), 0.0, max_t, 0.0), 2)
         clean_lines.append({"time": t_val, "text": text})
+
+    # Ensure strictly non-decreasing timestamps if any lines collapsed to 0
+    if len(clean_lines) > 1 and all(line["time"] == 0.0 for line in clean_lines) and duration > 2.0:
+        step = max(1.0, (duration - 1.5) / len(clean_lines))
+        for idx, line in enumerate(clean_lines):
+            line["time"] = round(0.8 + idx * step, 2)
 
     lrc_text = "\n".join(f"{_format_lrc_timestamp(item['time'])} {item['text']}" for item in clean_lines)
     return {

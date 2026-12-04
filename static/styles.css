@@ -477,29 +477,84 @@ label.field-label {
   min-width: 64px;
 }
 
-.karaoke-inline {
-  background: radial-gradient(circle at 50% 20%, rgba(140, 92, 246, 0.22), #090814);
+.karaoke-scroll-box {
+  background: radial-gradient(circle at 50% 20%, rgba(140, 92, 246, 0.2), #090814);
   border: 1px solid var(--line);
   border-radius: 18px;
-  padding: 26px 18px;
+  padding: 18px 14px;
+  height: 245px;
+  overflow-y: auto;
+  scroll-behavior: smooth;
   text-align: center;
-  min-height: 165px;
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
-  gap: 10px;
 }
 
-.k-active {
-  font-size: clamp(20px, 3.3vw, 30px);
+.k-scroll-line {
+  padding: 8px 12px;
+  margin: 4px 0;
+  border-radius: 12px;
+  font-size: 16px;
+  font-weight: 600;
+  color: rgba(218, 214, 245, 0.52);
+  cursor: pointer;
+  transition: all 0.24s ease;
+}
+
+.k-scroll-line.past {
+  opacity: 0.38;
+}
+
+.k-scroll-line.active {
+  color: #b7fff5;
+  font-size: 21px;
   font-weight: 800;
-  color: #a9fff4;
-  text-shadow: 0 0 24px rgba(37, 201, 184, 0.45);
+  background: rgba(37, 201, 184, 0.14);
+  text-shadow: 0 0 22px rgba(37, 201, 184, 0.5);
+  transform: scale(1.02);
 }
 
-.k-next {
-  font-size: 15px;
-  color: var(--muted);
+.deck-lyric-strip {
+  margin-top: 10px;
+  padding: 9px 14px;
+  border-radius: 12px;
+  background: rgba(37, 201, 184, 0.09);
+  border: 1px solid rgba(37, 201, 184, 0.25);
+  text-align: center;
+  font-weight: 700;
+  color: #b7fff5;
+  cursor: pointer;
+}
+
+.stage-scroll-box {
+  width: 100%;
+  max-width: 920px;
+  height: 62vh;
+  margin: auto;
+  overflow-y: auto;
+  scroll-behavior: smooth;
+  text-align: center;
+  padding: 80px 16px;
+}
+
+.stage-scroll-line {
+  padding: 14px 18px;
+  margin: 8px 0;
+  font-size: clamp(20px, 3vw, 30px);
+  font-weight: 700;
+  color: rgba(215, 210, 240, 0.45);
+  cursor: pointer;
+  transition: all 0.25s ease;
+}
+
+.stage-scroll-line.past {
+  opacity: 0.3;
+}
+
+.stage-scroll-line.active {
+  font-size: clamp(28px, 4.6vw, 46px);
+  font-weight: 800;
+  color: #ffffff;
+  text-shadow: 0 0 34px rgba(37, 201, 184, 0.65);
+  transform: scale(1.04);
 }
 
 .stage-overlay {
