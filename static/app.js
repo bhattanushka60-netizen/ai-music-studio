@@ -802,10 +802,12 @@
       fd.append("file", currentFileBlob, currentFileName);
       const params = { ...getRemixParams(), format };
       fd.append("params", JSON.stringify(params));
+      fd.append("async", "1");
 
       const res = await fetch("/api/remix", { method: "POST", body: fd });
-      const data = await parseJsonSafe(res);
-      if (!res.ok) throw new Error(data.detail || "Remix render failed");
+      const init = await parseJsonSafe(res);
+      if (!res.ok) throw new Error(init.detail || "Remix render failed");
+      const data = init.status === "processing" ? await pollJobStatus(init.job_id, "remixStatus") : init;
 
       await downloadViaBlob(data.download_url, data.filename);
       setStatus("remixStatus", `Done! Downloaded ${data.filename}.`);
@@ -956,9 +958,17 @@
         $("lyricsEditor").value = data.lrc_text;
         parseLyricsIntoSync(data.lrc_text);
         setStatus("lyricsStatus", `Auto-transcribed ${data.lines.length} synced lines in ${data.language || "song language"}!`);
-        setStatus("sepStatus", `Karaoke Ready (${data.mode})! Vocals removed & ${data.lines.length} ${data.language || ""} scrolling lyrics synced. Press ▶ Play to sing!`);
+        setStatus("sepStatus", `Karaoke Ready (${data.mode})! Vocals removed & ${data.lines.length} ${data.language || ""} scrolling lyrics synced.`);
       } else {
         setStatus("sepStatus", data.lyrics_note || "Vocals removed and Karaoke Instrumental loaded! Press ▶ Play to sing.");
+      }
+
+      // Start playback automatically with the vocal-removed track and scrolling lyrics
+      try {
+        await ensureAudioGraph();
+        await $("player").play();
+      } catch {
+        // Ignore browser autoplay restrictions; user can tap Play
       }
     } catch (e) {
       setStatus("sepStatus", `Auto Karaoke error: ${e.message}`, true);
@@ -1355,17 +1365,19 @@
     }
 
     $("renderVideoBtn").disabled = true;
-    setStatus("videoStatus", "Rendering HD 720p MP4 Karaoke Video with FFmpeg...");
+    setStatus("videoStatus", "Rendering MP4 Karaoke Video with FFmpeg...");
 
     try {
       const fd = new FormData();
       fd.append("file", currentFileBlob, currentFileName);
       fd.append("title", $("karaokeTitle").value.trim() || "AI Music Studio Karaoke");
       fd.append("lines", JSON.stringify(syncLines));
+      fd.append("async", "1");
 
       const res = await fetch("/api/karaoke-video", { method: "POST", body: fd });
-      const data = await parseJsonSafe(res);
-      if (!res.ok) throw new Error(data.detail || "Video render failed");
+      const init = await parseJsonSafe(res);
+      if (!res.ok) throw new Error(init.detail || "Video render failed");
+      const data = init.status === "processing" ? await pollJobStatus(init.job_id, "videoStatus") : init;
 
       $("videoPreview").src = data.download_url;
       bindBlobDownload($("dlVideoLink"), data.download_url, data.filename || "AI_Karaoke_Video.mp4", "videoStatus");

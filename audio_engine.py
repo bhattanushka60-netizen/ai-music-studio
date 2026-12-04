@@ -776,17 +776,17 @@ def build_ass_subtitles(
     header = f"""[Script Info]
 Title: {_ass_escape(title or 'AI Music Studio Karaoke')}
 ScriptType: v4.00+
-PlayResX: 1280
-PlayResY: 720
+PlayResX: 854
+PlayResY: 480
 WrapStyle: 0
 ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Title,Segoe UI,30,&H00E8E2FF,&H000000FF,&H00120E24,&H80000000,-1,0,0,0,100,100,1,0,1,2,1,8,48,48,28,1
-Style: Prev,Segoe UI,30,&H889994B8,&H000000FF,&H00100D1E,&H44000000,0,0,0,0,100,100,0,0,1,2,0,8,64,64,175,1
-Style: Active,Segoe UI,52,&H00D4F725,&H008C5CF6,&H00100D1E,&H88000000,-1,0,0,0,100,100,0,0,1,3,2,5,64,64,35,1
-Style: Next,Segoe UI,32,&H66DDD8F8,&H000000FF,&H00100D1E,&H66000000,0,0,0,0,100,100,0,0,1,2,1,2,64,64,140,1
+Style: Title,Sans,22,&H00E8E2FF,&H000000FF,&H00120E24,&H80000000,-1,0,0,0,100,100,1,0,1,2,1,8,32,32,20,1
+Style: Prev,Sans,21,&H889994B8,&H000000FF,&H00100D1E,&H44000000,0,0,0,0,100,100,0,0,1,2,0,8,40,40,112,1
+Style: Active,Sans,36,&H00D4F725,&H008C5CF6,&H00100D1E,&H88000000,-1,0,0,0,100,100,0,0,1,3,2,5,40,40,26,1
+Style: Next,Sans,22,&H66DDD8F8,&H000000FF,&H00100D1E,&H66000000,0,0,0,0,100,100,0,0,1,2,1,2,40,40,95,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -835,7 +835,7 @@ def render_karaoke_video(
     title: str,
     out_mp4_path: str | Path,
 ) -> Path:
-    """Render a 1280x720 MP4 karaoke video with live spectrum visualizer and burned-in lyrics."""
+    """Render an 854x480 MP4 karaoke video with live spectrum visualizer and burned-in lyrics."""
     duration = max(probe_duration(audio_path), 5.0)
     out_file = Path(out_mp4_path)
 
@@ -844,11 +844,11 @@ def render_karaoke_video(
         ass_name = "karaoke.ass"
         build_ass_subtitles(lines, title, tmp_dir / ass_name, duration)
 
-        # Create gradient dark backdrop + live frequency visualizer + ASS lyrics
+        # Low-RAM dark backdrop + live frequency visualizer + ASS scrolling lyrics
         filter_complex = (
-            f"color=c=#0d0b1a:s=1280x720:r=25:d={duration:.3f}[bg];"
-            f"[0:a]showfreqs=s=1280x160:mode=bar:ascale=log:fscale=log:colors=#8c5cf6|#25c9b8[spec];"
-            f"[bg][spec]overlay=0:560:shortest=1[v0];"
+            f"color=c=#0d0b1a:s=854x480:r=15:d={duration:.3f}[bg];"
+            f"[0:a]showfreqs=s=854x110:mode=bar:ascale=log:fscale=log:colors=#8c5cf6|#25c9b8[spec];"
+            f"[bg][spec]overlay=0:370:shortest=1[v0];"
             f"[v0]ass={ass_name}[v]"
         )
 
@@ -865,15 +865,17 @@ def render_karaoke_video(
                 "-c:v",
                 "libx264",
                 "-preset",
-                "veryfast",
+                "ultrafast",
+                "-threads",
+                "1",
                 "-crf",
-                "22",
+                "24",
                 "-pix_fmt",
                 "yuv420p",
                 "-c:a",
                 "aac",
                 "-b:a",
-                "192k",
+                "160k",
                 "-shortest",
                 str(out_file.resolve()),
             ],

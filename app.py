@@ -553,25 +553,40 @@ def api_remix():
     out_fmt = "wav" if str(params.get("format", "mp3")).lower() == "wav" else "mp3"
     out_name = f"AI_Music_Studio_Remix.{out_fmt}"
     out_path = job_dir / out_name
+    run_async = str(request.form.get("async", "0")) == "1"
+
+    def _build_remix_payload():
+        job_id = job_dir.name
+        return {
+            "success": True,
+            "job_id": job_id,
+            "filename": out_name,
+            "download_url": f"/api/jobs/{job_id}/{out_name}",
+        }
+
+    if run_async:
+        _write_job_status(job_dir, {"status": "processing", "message": f"Rendering {out_fmt.upper()} remix..."})
+
+        def _worker():
+            try:
+                audio_engine.render_remix_ffmpeg(input_path, out_path, params)
+                _write_job_status(job_dir, {"status": "done", "result": _build_remix_payload()})
+            except Exception as exc:
+                _write_job_status(job_dir, {"status": "error", "detail": f"Remix render failed: {exc}"})
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return jsonify({"status": "processing", "job_id": job_dir.name}), 202
 
     try:
         audio_engine.render_remix_ffmpeg(input_path, out_path, params)
-        job_id = job_dir.name
-        return jsonify(
-            {
-                "success": True,
-                "job_id": job_id,
-                "filename": out_name,
-                "download_url": f"/api/jobs/{job_id}/{out_name}",
-            }
-        )
+        return jsonify(_build_remix_payload())
     except Exception as exc:
         return jsonify({"detail": f"Remix render failed: {exc}"}), 500
 
 
 @app.route("/api/karaoke-video", methods=["POST", "OPTIONS"])
 def api_karaoke_video():
-    """Render a 720p MP4 karaoke video with synced lyrics (any language) and spectrum visualizer."""
+    """Render an MP4 karaoke video with synced lyrics (any language) and spectrum visualizer."""
     if request.method == "OPTIONS":
         return ("", 204)
 
@@ -591,18 +606,33 @@ def api_karaoke_video():
 
     out_name = "AI_Karaoke_Video.mp4"
     out_path = job_dir / out_name
+    run_async = str(request.form.get("async", "0")) == "1"
+
+    def _build_video_payload():
+        job_id = job_dir.name
+        return {
+            "success": True,
+            "job_id": job_id,
+            "filename": out_name,
+            "download_url": f"/api/jobs/{job_id}/{out_name}",
+        }
+
+    if run_async:
+        _write_job_status(job_dir, {"status": "processing", "message": "Rendering MP4 karaoke video..."})
+
+        def _worker():
+            try:
+                audio_engine.render_karaoke_video(input_path, lines, title, out_path)
+                _write_job_status(job_dir, {"status": "done", "result": _build_video_payload()})
+            except Exception as exc:
+                _write_job_status(job_dir, {"status": "error", "detail": f"Karaoke video render failed: {exc}"})
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return jsonify({"status": "processing", "job_id": job_dir.name}), 202
 
     try:
         audio_engine.render_karaoke_video(input_path, lines, title, out_path)
-        job_id = job_dir.name
-        return jsonify(
-            {
-                "success": True,
-                "job_id": job_id,
-                "filename": out_name,
-                "download_url": f"/api/jobs/{job_id}/{out_name}",
-            }
-        )
+        return jsonify(_build_video_payload())
     except Exception as exc:
         return jsonify({"detail": f"Karaoke video render failed: {exc}"}), 500
 
