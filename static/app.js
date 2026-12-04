@@ -145,7 +145,7 @@
       const data = await parseJsonSafe(res);
       const localModel = localStorage.getItem("aimusic_gemini_model");
       const localKey = (localStorage.getItem("aimusic_gemini_key") || "").trim();
-      $("geminiModelSelect").value = localModel || data.gemini_model || "gemini-2.5-flash";
+      $("geminiModelSelect").value = localModel || data.gemini_model || "gemini-3.8-flash";
       if (data.gemini_configured) {
         setStatus("settingsStatus", `Gemini API key configured on server (${data.gemini_key_masked}).`);
       } else if (localKey) {

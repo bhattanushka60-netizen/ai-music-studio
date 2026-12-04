@@ -75,7 +75,7 @@ def _req_gemini_key() -> str:
 
 def _req_gemini_model() -> str:
     """Resolve Gemini model from request header or server environment."""
-    return (request.headers.get("X-Gemini-Model", "").strip() or os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip())
+    return (request.headers.get("X-Gemini-Model", "").strip() or os.getenv("GEMINI_MODEL", "gemini-3.8-flash").strip())
 
 
 def _cleanup_old_jobs(max_age_seconds: int = 7200) -> None:
@@ -170,7 +170,7 @@ def health():
             "demucs": "installed" if audio_engine.has_demucs() else "optional (not installed)",
             "lyrics": "Gemini API configured" if key else "Gemini API key not set (manual/offline mode active)",
             "gemini_configured": bool(key),
-            "gemini_model": os.getenv("GEMINI_MODEL", "gemini-2.5-flash"),
+            "gemini_model": os.getenv("GEMINI_MODEL", "gemini-3.8-flash"),
             "urls": urls,
         }
     )
@@ -188,7 +188,7 @@ def settings():
             {
                 "gemini_configured": bool(key),
                 "gemini_key_masked": _mask_key(key),
-                "gemini_model": os.getenv("GEMINI_MODEL", "gemini-2.5-flash"),
+                "gemini_model": os.getenv("GEMINI_MODEL", "gemini-3.8-flash"),
             }
         )
 
@@ -212,7 +212,7 @@ def settings():
             "saved": True,
             "gemini_configured": bool(key),
             "gemini_key_masked": _mask_key(key),
-            "gemini_model": os.getenv("GEMINI_MODEL", "gemini-2.5-flash"),
+            "gemini_model": os.getenv("GEMINI_MODEL", "gemini-3.8-flash"),
         }
     )
 
